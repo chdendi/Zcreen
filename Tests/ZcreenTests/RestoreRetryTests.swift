@@ -92,6 +92,59 @@ final class RestoreRetryTests: XCTestCase {
         XCTAssertFalse(store.isRestoreInFlight)
     }
 
+    func testUnreadableRestorePositionCannotOverwriteTheSavedLayout() throws {
+        let scheduler = RetryScheduler()
+        let manager = RetryWindowManager()
+        manager.windows = [window(bundle: "a", pid: 501)]
+        manager.readbackUnavailable = true
+        let entry = saved("a")
+        let (store, service) = makeSnapshotService(scheduler: scheduler, manager: manager, entry: entry)
+        let file = try XCTUnwrap(store.snapshotFileURL(for: "main"))
+        let original = try Data(contentsOf: file)
+
+        _ = service.restoreCurrentLayout()
+        scheduler.runNext()
+        XCTAssertFalse(store.isRestoreInFlight)
+        _ = service.saveCurrentLayout(trigger: .periodic, force: false)
+
+        XCTAssertEqual(try Data(contentsOf: file), original)
+    }
+
+    func testCanceledRestoreProtectsPositionsBeforeVerification() throws {
+        let scheduler = RetryScheduler()
+        let manager = RetryWindowManager()
+        manager.windows = [window(bundle: "a", pid: 501)]
+        let entry = saved("a")
+        let (store, service) = makeSnapshotService(scheduler: scheduler, manager: manager, entry: entry)
+
+        _ = service.restoreCurrentLayout()
+        XCTAssertTrue(store.cancelRestore())
+        scheduler.runNext()
+        _ = service.saveCurrentLayout(trigger: .periodic, force: false)
+
+        XCTAssertEqual(manager.moves, 1)
+        XCTAssertEqual(store.load(profileKey: "main")?.windows, [entry])
+    }
+
+    func testEarlierRestoreCannotReplaceANewerManualCheckpoint() throws {
+        let scheduler = RetryScheduler()
+        let manager = RetryWindowManager()
+        manager.windows = [window(bundle: "a", pid: 501)]
+        manager.readbackUnavailable = true
+        let (store, service) = makeSnapshotService(scheduler: scheduler, manager: manager, entry: saved("a"))
+
+        _ = service.restoreCurrentLayout()
+        _ = service.saveCurrentLayout(trigger: .manual, force: true)
+        let file = try XCTUnwrap(store.snapshotFileURL(for: "main"))
+        let checkpoint = try Data(contentsOf: file)
+        XCTAssertEqual(store.load(profileKey: "main")?.windows.first?.frame.cgRect, evictedFrame)
+
+        scheduler.runNext()
+        _ = service.saveCurrentLayout(trigger: .periodic, force: false)
+
+        XCTAssertEqual(try Data(contentsOf: file), checkpoint)
+    }
+
     func testIdentityPairsWindowWhoseTitleChanged() throws {
         let scheduler = RetryScheduler()
         let manager = RetryWindowManager()
@@ -141,6 +194,21 @@ final class RestoreRetryTests: XCTestCase {
         return LayoutSnapshotStore(snapshotDirectory: directory, loadExisting: false,
                                    scheduleAfter: scheduler.schedule, runningBundleIds: { running })
     }
+
+    private func makeSnapshotService(scheduler: RetryScheduler, manager: RetryWindowManager, entry: WindowSnapshot)
+        -> (LayoutSnapshotStore, SnapshotService) {
+        let detector = ScreenDetector(shouldRegisterCallback: false)
+        detector.setStateForTesting(screens: [], profileKey: "main", profileLabel: "Main")
+        let configDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: configDirectory) }
+        let config = ConfigManager(loadFromDisk: false, configDirectory: configDirectory)
+        let store = makeStore(scheduler: scheduler, running: ["a"])
+        store.setScreenDetector(detector)
+        XCTAssertTrue(store.save(snapshot: snapshot([entry])))
+        let service = SnapshotService(screenSession: ScreenSessionService(screenDetector: detector),
+                                      configManager: config, windowManager: manager, snapshotStore: store)
+        return (store, service)
+    }
     private func snapshot(_ windows: [WindowSnapshot]) -> LayoutSnapshot {
         LayoutSnapshot(profileKey: "main", profileLabel: "Main", timestamp: Date(), windows: windows)
     }
@@ -164,15 +232,17 @@ private final class RetryScheduler {
 private final class RetryWindowManager: WindowManager {
     var windows: [WindowInfo] = []
     var frameOverride: CGRect?
+    var readbackUnavailable = false
     private(set) var moved: [(window: AXUIElement, frame: CGRect)] = []
     var moves: Int { moved.count }
-    override func getAllWindows() -> [WindowInfo] { windows }
+    override func getWindowInventory() -> Inventory { Inventory(windows: windows) }
     override func getWindows(bundleIds: Set<String>) -> [WindowInfo] {
         windows.filter { bundleIds.contains($0.bundleId ?? "") }
     }
     override func moveWindow(_ window: AXUIElement, toFrame frame: CGRect, constrainedTo bounds: CGRect? = nil) { moved.append((window, frame)) }
     /// Without an override, a window reads back wherever it was last moved.
     override func frame(of window: AXUIElement) -> CGRect? {
-        frameOverride ?? moved.last { CFEqual($0.window, window) }?.frame
+        if readbackUnavailable { return nil }
+        return frameOverride ?? moved.last { CFEqual($0.window, window) }?.frame
     }
 }

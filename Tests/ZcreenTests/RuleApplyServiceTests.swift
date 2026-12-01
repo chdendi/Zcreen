@@ -183,6 +183,25 @@ final class RuleApplyServiceTests: XCTestCase {
         XCTAssertEqual(orchestrator.lastAction, "Restoring layout for Desk")
     }
 
+    func testFailedRuleRestoreKeepsSavedPositionUntilWindowIsMoved() throws {
+        let fixture = makeFixture()
+        let saved = savedWindow(frame: portraitFrame, screen: fixture.portrait, screens: fixture.screens)
+        save([saved], in: fixture)
+        fixture.manager.windows = [runningWindow()]
+        let orchestrator = makeOrchestrator(fixture)
+
+        orchestrator.restoreCurrentLayout()
+        XCTAssertEqual(fixture.manager.moves.first?.frame, portraitFrame)
+        // The AX adapter records the move request but the window remains at its old frame.
+        orchestrator.performPeriodicAutoSaveForTesting()
+        XCTAssertEqual(fixture.store.load(profileKey: "desk")?.windows, [saved])
+
+        let repositioned = CGRect(x: -1000, y: -700, width: 650, height: 800)
+        fixture.manager.windows = [runningWindow(frame: repositioned)]
+        orchestrator.performPeriodicAutoSaveForTesting()
+        XCTAssertEqual(fixture.store.load(profileKey: "desk")?.windows.first?.frame.cgRect, repositioned)
+    }
+
     func testUnavailableRuleTargetKeepsOrdinarySnapshotRestore() throws {
         let fixture = makeFixture()
         let savedFrame = CGRect(x: 200, y: -1000, width: 858, height: 900)
@@ -366,7 +385,7 @@ private final class RuleTestWindowManager: WindowManager {
     private(set) var moves: [(window: AXUIElement, frame: CGRect)] = []
     private(set) var fallbackMoves: [(window: AXUIElement, targetScreen: ScreenInfo)] = []
 
-    override func getAllWindows() -> [WindowInfo] { windows }
+    override func getWindowInventory() -> Inventory { Inventory(windows: windows) }
 
     override func getWindows(bundleId: String) -> [WindowInfo] {
         windows.filter { $0.bundleId == bundleId }

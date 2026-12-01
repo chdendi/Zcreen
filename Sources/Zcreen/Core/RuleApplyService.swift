@@ -44,15 +44,17 @@ final class RuleApplyService {
     private let snapshotStore: LayoutSnapshotStore
     private let scheduleAfter: (TimeInterval, @escaping () -> Void) -> Void
     private let runningApps: () -> [RunningApp]
+    private let onRestoreOutcome: ((RestoreOutcome) -> Void)?
     /// Shared cancellation token for launch polling and post-restore rule retries.
     private var workGeneration: UInt64 = 0
     /// Scheduled closures of the current generation that have not run yet.
     private var pendingWorkCount = 0
+    var hasPendingWork: Bool { pendingWorkCount > 0 }
 
     /// Stops launch polling and rule retries. Returns whether any were still scheduled.
     @discardableResult
     func cancelPendingWork() -> Bool {
-        let hadPendingWork = pendingWorkCount > 0
+        let hadPendingWork = hasPendingWork
         workGeneration &+= 1
         pendingWorkCount = 0
         return hadPendingWork
@@ -64,7 +66,8 @@ final class RuleApplyService {
          ruleEngine: RuleEngine,
          snapshotStore: LayoutSnapshotStore,
          scheduleAfter: @escaping (TimeInterval, @escaping () -> Void) -> Void,
-         runningApps: @escaping () -> [RunningApp] = RunningApp.current) {
+         runningApps: @escaping () -> [RunningApp] = RunningApp.current,
+         onRestoreOutcome: ((RestoreOutcome) -> Void)? = nil) {
         self.screenSession = screenSession
         self.configManager = configManager
         self.windowManager = windowManager
@@ -72,6 +75,7 @@ final class RuleApplyService {
         self.snapshotStore = snapshotStore
         self.scheduleAfter = scheduleAfter
         self.runningApps = runningApps
+        self.onRestoreOutcome = onRestoreOutcome
     }
 
     private func schedule(after delay: TimeInterval, generation: UInt64, _ work: @escaping () -> Void) {
@@ -254,7 +258,8 @@ final class RuleApplyService {
                               configuration: Configuration) -> Int {
         let screens = screenSession.currentScreens
         let windowFilter = WindowFilter(configuration: configuration)
-        let savedWindows = snapshotStore.load(profileKey: screenSession.currentProfileKey)?.windows.filter {
+        let profileKey = screenSession.currentProfileKey
+        let savedWindows = snapshotStore.load(profileKey: profileKey)?.windows.filter {
             $0.bundleId == windows.first?.bundleId && windowFilter.allows(snapshot: $0)
                 && $0.resolvedFrame(on: targetScreen, using: screens) != nil
         } ?? []
@@ -268,7 +273,7 @@ final class RuleApplyService {
         }
         let assignments = WindowMatcher.match(
             saved: savedWindows, running: candidates,
-            savedElements: snapshotStore.identityElements(for: savedWindows, profileKey: screenSession.currentProfileKey),
+            savedElements: snapshotStore.identityElements(for: savedWindows, profileKey: profileKey),
             runningElements: windows.map(\.axWindow)
         )
         let savedByRunningIndex = Dictionary(uniqueKeysWithValues: assignments.map {
@@ -276,29 +281,45 @@ final class RuleApplyService {
         })
 
         var applied = 0
+        var verified: [RestoreOutcome.Placement] = []
+        var unverified: [RestoreOutcome.Drifted] = []
+        var orphans: [RestoreOutcome.Orphan] = []
+        let assignedSlots = Set(assignments.map(\.savedIndex))
+        let unresolved = savedWindows.enumerated().filter { !assignedSlots.contains($0.offset) }.map(\.element)
         for (index, win) in windows.enumerated() {
             if let saved = savedByRunningIndex[index],
                let target = saved.resolvedFrame(on: targetScreen, using: screens) {
-                if win.frame.isClose(to: target, tolerance: Constants.Restore.inPlaceTolerance) { continue }
+                if win.frame.isClose(to: target, tolerance: Constants.Restore.inPlaceTolerance) {
+                    verified.append(.init(window: win.axWindow, saved: saved))
+                    continue
+                }
                 windowManager.moveWindow(win.axWindow, toFrame: target)
+                // A request is not proof that AX honored the move. The next capture
+                // confirms the target or records where the window actually settled.
+                unverified.append(.init(window: win.axWindow, saved: saved, frame: nil, target: target))
                 Log.rule.info("Restored saved geometry for \(win.appName) on \(targetScreen.name) at \(target.debugDescription)")
                 applied += 1
                 continue
             }
 
             let center = CGPoint(x: win.frame.midX, y: win.frame.midY)
-            if CoordinateConverter.containsAccessibilityPoint(
+            let isOnTarget = CoordinateConverter.containsAccessibilityPoint(
                 center,
                 in: targetScreen,
                 screens: screens
-            ) {
-                continue
+            )
+            if !unresolved.isEmpty {
+                orphans.append(.init(window: win.axWindow, bundleId: win.bundleId ?? "",
+                                     frame: isOnTarget ? win.frame : nil))
             }
+            if isOnTarget { continue }
 
             windowManager.moveWindowToScreen(win.axWindow, currentFrame: win.frame, targetScreen: targetScreen)
             applied += 1
         }
 
+        onRestoreOutcome?(.init(profileKey: profileKey, placedCount: verified.count,
+                                drifted: unverified, orphans: orphans, unresolved: unresolved, verified: verified))
         return applied
     }
 }

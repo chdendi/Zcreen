@@ -135,20 +135,22 @@ final class Orchestrator: ObservableObject {
 
         let resolvedScreenSessionService = ScreenSessionService(screenDetector: screenDetector)
         self.screenSessionService = resolvedScreenSessionService
-        self.snapshotService = SnapshotService(
+        let resolvedSnapshotService = SnapshotService(
             screenSession: resolvedScreenSessionService,
             configManager: configManager,
             windowManager: windowManager,
             snapshotStore: snapshotStore,
             now: now
         )
+        self.snapshotService = resolvedSnapshotService
         self.ruleApplyService = RuleApplyService(
             screenSession: resolvedScreenSessionService,
             configManager: configManager,
             windowManager: windowManager,
             ruleEngine: ruleEngine,
             snapshotStore: snapshotStore,
-            scheduleAfter: scheduleAfter
+            scheduleAfter: scheduleAfter,
+            onRestoreOutcome: { [weak resolvedSnapshotService] in resolvedSnapshotService?.recordRestoreOutcome($0) }
         )
 
         self.isAccessibilityTrusted = isAccessibilityTrusted
@@ -439,7 +441,9 @@ final class Orchestrator: ObservableObject {
             lastReconfigActivityAt = now()
             return
         }
-        autoSaveCurrentLayout(trigger: .screenWillChange)
+        if !interruptedRestore, !interruptedRules {
+            autoSaveCurrentLayout(trigger: .screenWillChange)
+        }
         markScreenReconfiguring()
     }
 
@@ -597,6 +601,7 @@ final class Orchestrator: ObservableObject {
     @discardableResult
     private func captureLayout(trigger: SnapshotService.Trigger, force: Bool) -> SnapshotService.SaveResult? {
         guard ensureAccessibilityPermission(promptIfNeeded: false) else { return nil }
+        if !force, ruleApplyService.hasPendingWork { return .deferred }
         let startedAt = now()
         // The pre-change save races WindowServer; drop it if the displays already changed.
         let validate: (() -> Bool)? = trigger == .screenWillChange

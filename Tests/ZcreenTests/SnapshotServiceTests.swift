@@ -90,6 +90,50 @@ final class SnapshotServiceTests: XCTestCase {
         XCTAssertEqual(fixture.store.saveCallCount, 0)
     }
 
+    func testAutomaticSaveUpdatesVisibleWindowAndPreservesMissingWindowOfSameApp() {
+        let fixture = makeFixture()
+        let first = makeWindow(bundleId: "com.test.a", title: "First document", x: 10)
+        let missing = makeWindow(bundleId: "com.test.a", title: "Second document", x: 500)
+        fixture.store.storedSnapshots["main"] = makeSnapshot(windows: [first, missing])
+        let updated = makeWindow(bundleId: "com.test.a", title: "First document", x: 80)
+        capture(fixture, [(updated, AXUIElementCreateApplication(905))])
+
+        _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows, [updated, missing])
+    }
+
+    func testAutomaticSavePreservesMissingHistoryWhenIncompleteCaptureHasSameCount() {
+        let fixture = makeFixture()
+        let first = makeWindow(bundleId: "com.test.a", title: "First document", x: 10)
+        let missing = makeWindow(bundleId: "com.test.a", title: "Second document", x: 500)
+        fixture.store.storedSnapshots["main"] = makeSnapshot(windows: [first, missing])
+        let updated = makeWindow(bundleId: "com.test.a", title: "First document", x: 80)
+        let new = makeWindow(bundleId: "com.test.a", title: "New document", x: 900)
+        capture(fixture, [(updated, nil), (new, nil)])
+        fixture.store.incompleteBundleIds = ["com.test.a"]
+
+        _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows, [updated, missing])
+    }
+
+    func testPartialCaptureUsesAXIdentityForWindowsWithTheSameTitle() {
+        let fixture = makeFixture()
+        let left = makeWindow(bundleId: "com.test.a", title: "Document", x: 10)
+        let right = makeWindow(bundleId: "com.test.a", title: "Document", x: 500)
+        let leftElement = AXUIElementCreateApplication(906)
+        let rightElement = AXUIElementCreateApplication(907)
+        capture(fixture, [(left, leftElement), (right, rightElement)])
+        _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+
+        let movedRight = makeWindow(bundleId: "com.test.a", title: "Document", x: 700)
+        capture(fixture, [(movedRight, rightElement)])
+        _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows, [left, movedRight])
+    }
+
     func testForcedManualSaveStillPreservesMissingApps() {
         let fixture = makeFixture()
         let existingB = makeWindow(bundleId: "com.test.b", title: "B", x: 500)
@@ -159,9 +203,12 @@ final class SnapshotServiceTests: XCTestCase {
         _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
         XCTAssertTrue(fixture.store.storedSnapshots["main"]?.windows.contains(moved) == true)
 
-        // After the guard lifetime the regular merge takes over again.
+        // After the guard expires the partial capture still cannot prove the older slot is gone.
         fixture.clock.advance(by: Constants.Timing.restoreGuardLifetime + 1)
         _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows, [savedLeft, moved])
+
+        _ = fixture.service.saveCurrentLayout(trigger: .manual, force: true)
         XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows, [moved])
     }
 
@@ -339,6 +386,7 @@ private final class StubSnapshotStore: LayoutSnapshotStore {
     var restoreOutcome: RestoreOutcome?
     var nextCapturedSnapshot = LayoutSnapshot(profileKey: "", profileLabel: "", timestamp: Date(), windows: [])
     var nextCapturedElements: [AXUIElement?] = []
+    var incompleteBundleIds: Set<String> = []
 
     override var isRestoreInFlight: Bool { inFlight }
 
@@ -373,6 +421,7 @@ private final class StubSnapshotStore: LayoutSnapshotStore {
                                 screens: [ScreenInfo], excludeAppMatchers: [AppMatcher],
                                 windowFilter: WindowFilter) -> CapturedLayout {
         lastExcludeAppMatchers = excludeAppMatchers
-        return CapturedLayout(snapshot: nextCapturedSnapshot, elements: nextCapturedElements)
+        return CapturedLayout(snapshot: nextCapturedSnapshot, elements: nextCapturedElements,
+                              incompleteBundleIds: incompleteBundleIds)
     }
 }

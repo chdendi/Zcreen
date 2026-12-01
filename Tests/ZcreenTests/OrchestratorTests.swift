@@ -1092,8 +1092,8 @@ private final class TestWindowManager: WindowManager {
     private(set) var moveToScreenCallCount = 0
     private(set) var movedFrames: [CGRect] = []
 
-    override func getAllWindows() -> [WindowInfo] {
-        windowsByBundle.values.flatMap { $0 }
+    override func getWindowInventory() -> Inventory {
+        Inventory(windows: windowsByBundle.values.flatMap { $0 })
     }
 
     override func getWindows(bundleId: String) -> [WindowInfo] {

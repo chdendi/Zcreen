@@ -23,10 +23,15 @@ class WindowManager {
         let axWindow: AXUIElement
     }
 
-    func getAllWindows() -> [WindowInfo] {
+    struct Inventory {
+        let windows: [WindowInfo]
+        var incompleteBundleIds: Set<String> = []
+    }
+
+    func getWindowInventory() -> Inventory {
         guard AccessibilityHelper.isTrusted else {
             Log.window.warning("Accessibility not trusted, cannot enumerate windows")
-            return []
+            return Inventory(windows: [])
         }
         return enumerateWindows { _ in true }
     }
@@ -35,39 +40,46 @@ class WindowManager {
     /// Restore paths use this so apps absent from the snapshot are never queried.
     func getWindows(bundleIds: Set<String>) -> [WindowInfo] {
         guard !bundleIds.isEmpty, AccessibilityHelper.isTrusted else { return [] }
-        return enumerateWindows { bundleIds.contains($0.bundleIdentifier ?? "") }
+        return enumerateWindows { bundleIds.contains($0.bundleIdentifier ?? "") }.windows
     }
 
-    private func enumerateWindows(including include: (NSRunningApplication) -> Bool) -> [WindowInfo] {
+    private func enumerateWindows(including include: (NSRunningApplication) -> Bool) -> Inventory {
         var result: [WindowInfo] = []
+        var incompleteBundleIds = Set<String>()
         let now = Date()
         unresponsiveUntil = unresponsiveUntil.filter { $0.value > now }
 
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && include(app) {
             let pid = app.processIdentifier
-            guard unresponsiveUntil[pid] == nil else { continue }
             let bundleId = app.bundleIdentifier
+            guard unresponsiveUntil[pid] == nil else {
+                incompleteBundleIds.insert(bundleId ?? "")
+                continue
+            }
             let appName = app.localizedName ?? "Unknown"
 
             let appElement = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(appElement, Constants.Accessibility.messagingTimeout)
             var windowsRef: CFTypeRef?
             let err = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
-            if err == .cannotComplete {
-                markUnresponsive(pid: pid, appName: appName)
+            guard err == .success, let windows = windowsRef as? [AXUIElement] else {
+                incompleteBundleIds.insert(bundleId ?? "")
+                if err == .cannotComplete { markUnresponsive(pid: pid, appName: appName) }
                 continue
             }
-            guard err == .success, let windows = windowsRef as? [AXUIElement] else { continue }
 
             for window in windows {
                 // The timeout is stored on this element, so later moves of the window inherit it.
                 AXUIElementSetMessagingTimeout(window, Constants.Accessibility.messagingTimeout)
                 let (frame, frameError) = readWindowFrame(window)
-                if frameError == .cannotComplete {
-                    markUnresponsive(pid: pid, appName: appName)
-                    break
+                guard let frame else {
+                    incompleteBundleIds.insert(bundleId ?? "")
+                    if frameError == .cannotComplete {
+                        markUnresponsive(pid: pid, appName: appName)
+                        break
+                    }
+                    continue
                 }
-                guard let frame else { continue }
                 let title = getWindowTitle(window)
                 let role = getStringAttribute(window, attribute: kAXRoleAttribute as CFString)
                 let subrole = getStringAttribute(window, attribute: kAXSubroleAttribute as CFString)
@@ -86,7 +98,7 @@ class WindowManager {
             }
         }
 
-        return result
+        return Inventory(windows: result, incompleteBundleIds: incompleteBundleIds)
     }
 
     private func markUnresponsive(pid: pid_t, appName: String) {
@@ -103,11 +115,11 @@ class WindowManager {
 
     func getWindows(bundleId: String) -> [WindowInfo] {
         guard AccessibilityHelper.isTrusted else { return [] }
-        return enumerateWindows { $0.bundleIdentifier == bundleId }
+        return enumerateWindows { $0.bundleIdentifier == bundleId }.windows
     }
 
     func getAllWindows(filter: WindowFilter) -> [WindowInfo] {
-        getAllWindows().filter(filter.allows(window:))
+        getWindowInventory().windows.filter(filter.allows(window:))
     }
 
     func getWindows(bundleIds: Set<String>, filter: WindowFilter) -> [WindowInfo] {

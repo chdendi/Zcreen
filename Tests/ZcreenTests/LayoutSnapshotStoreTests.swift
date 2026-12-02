@@ -398,8 +398,8 @@ private final class SnapshotTestWindowManager: WindowManager {
         super.init()
     }
 
-    override func getAllWindows() -> [WindowInfo] {
-        windows
+    override func getWindowInventory() -> Inventory {
+        Inventory(windows: windows)
     }
 }
 
@@ -412,8 +412,8 @@ private final class RestoreCountingWindowManager: WindowManager {
         super.init()
     }
 
-    override func getAllWindows() -> [WindowInfo] {
-        windows
+    override func getWindowInventory() -> Inventory {
+        Inventory(windows: windows)
     }
 
     override func getWindows(bundleIds: Set<String>) -> [WindowInfo] {

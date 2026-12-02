@@ -7,31 +7,40 @@ struct CapturedLayout {
     let snapshot: LayoutSnapshot
     /// Aligned by index with `snapshot.windows`; nil when the source element is unknown.
     let elements: [AXUIElement?]
+    var incompleteBundleIds: Set<String> = []
 }
 
 /// What a finished restore actually achieved. Saves use it to keep windows that were not
 /// put back from being written into the snapshot at the position macOS left them in.
 struct RestoreOutcome {
+    struct Placement {
+        let window: AXUIElement
+        let saved: WindowSnapshot
+    }
+
     struct Drifted {
         let window: AXUIElement
         let saved: WindowSnapshot
-        let frame: CGRect
+        /// Nil when the restored position could not be read back.
+        let frame: CGRect?
+        var target: CGRect? = nil
     }
 
     struct Orphan {
         let window: AXUIElement
         let bundleId: String
-        let frame: CGRect
+        let frame: CGRect?
     }
 
     let profileKey: String
     let placedCount: Int
-    /// Moved, but the app ended up somewhere else.
+    /// The requested position was missed or could not be confirmed.
     let drifted: [Drifted]
     /// Unmatched running windows of apps that still have unresolved saved entries.
     let orphans: [Orphan]
     /// Saved windows of running apps that were never placed.
     let unresolved: [WindowSnapshot]
+    var verified: [Placement] = []
 
     var isComplete: Bool { drifted.isEmpty && unresolved.isEmpty }
 }
@@ -146,8 +155,10 @@ class LayoutSnapshotStore: ObservableObject {
     func captureLayout(profileKey: String, profileLabel: String, windowManager: WindowManager,
                        screens: [ScreenInfo], excludeAppMatchers: [AppMatcher] = [],
                        windowFilter: WindowFilter) -> CapturedLayout {
-        let allWindows = windowManager.getAllWindows(filter: windowFilter).filter {
-            !isExcluded(bundleId: $0.bundleId, appName: $0.appName, excludeAppMatchers: excludeAppMatchers)
+        let inventory = windowManager.getWindowInventory()
+        let allWindows = inventory.windows.filter {
+            windowFilter.allows(window: $0) &&
+                !isExcluded(bundleId: $0.bundleId, appName: $0.appName, excludeAppMatchers: excludeAppMatchers)
         }
         let pairs = allWindows.map { win -> (snapshot: WindowSnapshot, element: AXUIElement) in
             let screen = findScreen(for: win.frame, in: screens)
@@ -174,7 +185,8 @@ class LayoutSnapshotStore: ObservableObject {
         return CapturedLayout(
             snapshot: LayoutSnapshot(profileKey: profileKey, profileLabel: profileLabel,
                                      timestamp: Date(), windows: pairs.map(\.snapshot)),
-            elements: pairs.map { Optional($0.element) }
+            elements: pairs.map { Optional($0.element) },
+            incompleteBundleIds: inventory.incompleteBundleIds
         )
     }
 
@@ -211,9 +223,13 @@ class LayoutSnapshotStore: ObservableObject {
     /// Stops the in-flight restore. Returns whether one was still placing or verifying windows.
     @discardableResult
     func cancelRestore() -> Bool {
-        let wasRunning = activeRestore != nil
-        activeRestore = nil
-        return wasRunning
+        guard let run = activeRestore else { return false }
+        // A canceled restore still owns the positions it may have changed.
+        let unverified = run.moved.map {
+            RestoreOutcome.Drifted(window: $0.window, saved: $0.saved, frame: nil, target: $0.target)
+        }
+        completeRestore(run, drifted: unverified, canceled: true)
+        return true
     }
 
     func restoreSnapshot(_ snapshot: LayoutSnapshot, windowManager: WindowManager,
@@ -270,7 +286,7 @@ class LayoutSnapshotStore: ObservableObject {
                 let target = savedWindow.resolvedFrame(using: currentScreens)
                 let label = assignment.isIdentity ? "identity" : (assignment.isLowConfidence ? "low-confidence" : "matched")
                 let name = savedWindow.windowTitle ?? savedWindow.appName
-                run.markPlaced(window.axWindow)
+                run.markPlaced(window.axWindow, saved: savedWindow)
                 // Re-setting a frame the window already has still makes apps re-layout and flicker.
                 if window.frame.isClose(to: target, tolerance: Constants.Restore.inPlaceTolerance) {
                     Log.snapshot.info("RESTORE: \(label) '\(name)' already in place")
@@ -316,33 +332,36 @@ class LayoutSnapshotStore: ObservableObject {
             guard let self, run === self.activeRestore else { return }
             var drifted: [RestoreOutcome.Drifted] = []
             for move in run.moved {
-                guard let actual = run.windowManager.frame(of: move.window),
-                      !actual.isClose(to: move.target, tolerance: Constants.Restore.driftTolerance)
-                else { continue }
-                let name = move.saved.windowTitle ?? move.saved.appName
-                Log.snapshot.info("RESTORE: '\(name)' drifted to \(actual); re-applying \(move.target)")
-                run.windowManager.moveWindow(move.window, toFrame: move.target)
-                if let after = run.windowManager.frame(of: move.window),
-                   !after.isClose(to: move.target, tolerance: Constants.Restore.driftTolerance) {
-                    drifted.append(.init(window: move.window, saved: move.saved, frame: after))
+                var actual = run.windowManager.frame(of: move.window)
+                if let frame = actual, !frame.isClose(to: move.target, tolerance: Constants.Restore.driftTolerance) {
+                    let name = move.saved.windowTitle ?? move.saved.appName
+                    Log.snapshot.info("RESTORE: '\(name)' drifted to \(frame); re-applying \(move.target)")
+                    run.windowManager.moveWindow(move.window, toFrame: move.target)
+                    actual = run.windowManager.frame(of: move.window)
+                }
+                if actual?.isClose(to: move.target, tolerance: Constants.Restore.driftTolerance) != true {
+                    drifted.append(.init(window: move.window, saved: move.saved, frame: actual, target: move.target))
                 }
             }
             self.completeRestore(run, drifted: drifted)
         }
     }
 
-    private func completeRestore(_ run: RestoreRun, drifted: [RestoreOutcome.Drifted]) {
+    private func completeRestore(_ run: RestoreRun, drifted: [RestoreOutcome.Drifted], canceled: Bool = false) {
         activeRestore = nil
         let unresolvedBundles = Set(run.pending.map(\.bundleId))
         let orphans = run.orphans
             .filter { unresolvedBundles.contains($0.bundleId) }
             .map { orphan in
-                RestoreOutcome.Orphan(window: orphan.window, bundleId: orphan.bundleId,
-                                      frame: run.windowManager.frame(of: orphan.window) ?? orphan.frame)
+                let frame = canceled ? nil : run.windowManager.frame(of: orphan.window) ?? orphan.frame
+                return RestoreOutcome.Orphan(window: orphan.window, bundleId: orphan.bundleId, frame: frame)
             }
-        let outcome = RestoreOutcome(profileKey: run.profileKey, placedCount: run.placedCount - drifted.count,
-                                     drifted: drifted, orphans: orphans, unresolved: run.pending)
-        if outcome.isComplete {
+        let verified = run.placed.filter { placement in !drifted.contains { CFEqual($0.window, placement.window) } }
+        let outcome = RestoreOutcome(profileKey: run.profileKey, placedCount: verified.count,
+                                     drifted: drifted, orphans: orphans, unresolved: run.pending, verified: verified)
+        if canceled {
+            Log.snapshot.info("RESTORE: canceled for '\(run.profileLabel)'")
+        } else if outcome.isComplete {
             Log.snapshot.info("RESTORE: finished for '\(run.profileLabel)' (\(outcome.placedCount) windows placed)")
         } else {
             Log.snapshot.warning(
@@ -486,9 +505,8 @@ private final class RestoreRun {
     let completion: ((RestoreOutcome) -> Void)?
     var pending: [WindowSnapshot]
     var moved: [(window: AXUIElement, saved: WindowSnapshot, target: CGRect)] = []
-    private(set) var placedCount = 0
     private(set) var orphans: [RestoreOutcome.Orphan] = []
-    private var placed: [AXUIElement] = []
+    private(set) var placed: [RestoreOutcome.Placement] = []
 
     init(profileKey: String, profileLabel: String, windowManager: WindowManager,
          excludeAppMatchers: [AppMatcher], windowFilter: WindowFilter,
@@ -503,12 +521,11 @@ private final class RestoreRun {
     }
 
     func isCompleted(_ window: AXUIElement) -> Bool {
-        placed.contains { CFEqual($0, window) }
+        placed.contains { CFEqual($0.window, window) }
     }
 
-    func markPlaced(_ window: AXUIElement) {
-        placed.append(window)
-        placedCount += 1
+    func markPlaced(_ window: AXUIElement, saved: WindowSnapshot) {
+        placed.append(.init(window: window, saved: saved))
         orphans.removeAll { CFEqual($0.window, window) }
     }
 

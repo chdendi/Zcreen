@@ -2,6 +2,8 @@ import ApplicationServices
 import Foundation
 
 final class SnapshotService {
+    private typealias CapturedWindow = (window: WindowSnapshot, element: AXUIElement?)
+
     enum Trigger: String {
         case manual
         case periodic
@@ -58,17 +60,17 @@ final class SnapshotService {
         struct Protected {
             let window: AXUIElement
             let bundleId: String
-            let baseline: CGRect
+            var baseline: CGRect?
+            let target: CGRect?
             /// The saved entry a drifted window belongs to; nil for unmatched windows.
             let saved: WindowSnapshot?
         }
 
-        let profileKey: String
         var protected: [Protected]
         var carried: [WindowSnapshot]
         /// Carried entries without protected windows (an app that has not reopened a window
         /// yet) are kept only until this date.
-        let expiresAt: Date
+        var expiresAt: Date
     }
 
     private let screenSession: ScreenSessionService
@@ -76,7 +78,7 @@ final class SnapshotService {
     private let windowManager: WindowManager
     private let snapshotStore: LayoutSnapshotStore
     private let now: () -> Date
-    private var restoreGuard: RestoreGuard?
+    private var restoreGuards: [String: RestoreGuard] = [:]
 
     init(screenSession: ScreenSessionService,
          configManager: ConfigManager,
@@ -97,13 +99,13 @@ final class SnapshotService {
             return .deferred
         }
 
-        let configuration = configManager.configuration
+        let filter = WindowFilter(configuration: configManager.configuration)
         let captured = snapshotStore.captureLayout(
             profileKey: screenSession.currentProfileKey,
             profileLabel: screenSession.currentProfileLabel,
             windowManager: windowManager,
             screens: screenSession.currentScreens,
-            windowFilter: WindowFilter(configuration: configuration)
+            windowFilter: filter
         )
 
         if let validate, !validate() {
@@ -111,17 +113,20 @@ final class SnapshotService {
             return .discarded
         }
 
-        if force { restoreGuard = nil }
-        let pairs = guardedWindows(in: captured).sorted { LayoutSnapshotStore.compareWindowSnapshots($0.window, $1.window) }
-        let effective = LayoutSnapshot(
+        let profileKey = captured.snapshot.profileKey
+        let existing = snapshotStore.load(profileKey: profileKey)
+        let previous = existing?.windows.filter(filter.allows(snapshot:)) ?? []
+        var restoreGuard = force ? nil : restoreGuards[profileKey]
+        let capturedWindows = guardedWindows(in: captured, previous: previous, restoreGuard: &restoreGuard)
+        let pairs = merging(captured: capturedWindows, into: previous,
+                            profileKey: profileKey, force: force, incompleteBundleIds: captured.incompleteBundleIds)
+            .sorted { LayoutSnapshotStore.compareWindowSnapshots($0.window, $1.window) }
+        let snapshot = LayoutSnapshot(
             profileKey: captured.snapshot.profileKey,
             profileLabel: captured.snapshot.profileLabel,
             timestamp: captured.snapshot.timestamp,
             windows: pairs.map(\.window)
         )
-
-        let existing = snapshotStore.load(profileKey: effective.profileKey)
-        let snapshot = merging(captured: effective, into: existing)
 
         // Empty AX captures cannot erase saved positions. Explicit exclusions may
         // still remove old entries, even when every current app is excluded.
@@ -131,13 +136,14 @@ final class SnapshotService {
         }
 
         let rememberIdentities = { [snapshotStore] in
-            snapshotStore.rememberIdentities(profileKey: effective.profileKey,
+            snapshotStore.rememberIdentities(profileKey: profileKey,
                                              windows: pairs.map(\.window), elements: pairs.map(\.element))
         }
 
         if !force,
            let existing,
            existing.windows == snapshot.windows {
+            restoreGuards[profileKey] = restoreGuard
             rememberIdentities()
             Log.snapshot.info("Skipped snapshot save [\(trigger.logLabel)] because layout is unchanged")
             return .unchanged
@@ -149,6 +155,7 @@ final class SnapshotService {
             snapshotStore.archiveCurrentVersion(profileKey: snapshot.profileKey, force: true)
         }
         guard snapshotStore.save(snapshot: snapshot) else { return .failed }
+        restoreGuards[profileKey] = restoreGuard
         if trigger == .manual {
             snapshotStore.archiveCurrentVersion(profileKey: snapshot.profileKey, force: true)
         }
@@ -158,18 +165,24 @@ final class SnapshotService {
     }
 
     /// Applies the restore guard to a capture: protected windows the user has not touched are
-    /// left out and their saved slots carried over instead. Carried entries have no element.
-    private func guardedWindows(in captured: CapturedLayout) -> [(window: WindowSnapshot, element: AXUIElement?)] {
+    /// left out and their saved slots carried over instead.
+    private func guardedWindows(in captured: CapturedLayout, previous: [WindowSnapshot],
+                                restoreGuard: inout RestoreGuard?) -> [CapturedWindow] {
         let pairs = captured.snapshot.windows.enumerated().map { index, window in
             (window: window, element: index < captured.elements.count ? captured.elements[index] : nil)
         }
-        guard var guardState = restoreGuard, guardState.profileKey == captured.snapshot.profileKey else {
-            return pairs
-        }
+        guard var guardState = restoreGuard else { return pairs }
+        // A manual checkpoint written while older work was in flight takes precedence
+        // over entries reported by that restore when it eventually finishes.
+        guardState.carried.removeAll { !previous.contains($0) }
 
-        let capturedBundles = Set(captured.snapshot.windows.map(\.bundleId))
-        var kept: [(window: WindowSnapshot, element: AXUIElement?)] = []
-        var remaining = guardState.protected
+        let capturedByApp = Dictionary(grouping: captured.snapshot.windows, by: \.bundleId)
+        let previousByApp = Dictionary(grouping: previous, by: \.bundleId)
+        var kept: [CapturedWindow] = []
+        var remaining = guardState.protected.filter { entry in
+            if let saved = entry.saved { return guardState.carried.contains(saved) }
+            return guardState.carried.contains { $0.bundleId == entry.bundleId }
+        }
         var stillProtected: [RestoreGuard.Protected] = []
 
         for pair in pairs {
@@ -178,21 +191,26 @@ final class SnapshotService {
                 kept.append(pair)
                 continue
             }
-            let protected = remaining.remove(at: index)
-            if pair.window.frame.cgRect.isClose(to: protected.baseline, tolerance: Constants.Restore.inPlaceTolerance) {
+            var protected = remaining.remove(at: index)
+            let current = pair.window.frame.cgRect
+            let reachedTarget = protected.target?.isClose(to: current, tolerance: Constants.Restore.driftTolerance) == true
+            if !reachedTarget, current.isClose(to: protected.baseline ?? current, tolerance: Constants.Restore.inPlaceTolerance) {
+                if protected.baseline == nil { protected.baseline = current }
                 stillProtected.append(protected)
                 continue
             }
-            // Moved since the restore finished: the user placed it, so it speaks for itself.
             kept.append(pair)
             if let saved = protected.saved, let carriedIndex = guardState.carried.firstIndex(of: saved) {
                 guardState.carried.remove(at: carriedIndex)
             }
-            Log.snapshot.info("Restore guard: '\(pair.window.windowTitle ?? pair.window.appName)' was moved; saving its new position")
         }
-        // Protected windows missing from a capture that still contains their app were closed.
-        // If the whole app is missing, AX probably returned nothing this time; keep waiting.
-        stillProtected += remaining.filter { !capturedBundles.contains($0.bundleId) }
+        // A missing window may be closed or temporarily unavailable. Keep the guard
+        // when AX reported a failure or the capture itself looks incomplete.
+        stillProtected += remaining.filter {
+            guard let current = capturedByApp[$0.bundleId] else { return true }
+            return captured.incompleteBundleIds.contains($0.bundleId) ||
+                current.count < (previousByApp[$0.bundleId]?.count ?? 0)
+        }
         guardState.protected = stillProtected
 
         if stillProtected.isEmpty, guardState.carried.isEmpty || now() >= guardState.expiresAt {
@@ -204,52 +222,74 @@ final class SnapshotService {
 
         // Only stand in for apps present in this capture; for absent apps the regular merge
         // already keeps every saved entry.
-        let filter = WindowFilter(configuration: configManager.configuration)
-        let carried = guardState.carried.filter { capturedBundles.contains($0.bundleId) && filter.allows(snapshot: $0) }
-        return kept + carried.map { (window: $0, element: nil) }
+        let carried = guardState.carried.filter { capturedByApp[$0.bundleId] != nil }
+        return kept + carried.map { entry in
+            (window: entry, element: stillProtected.first { $0.saved == entry }?.window)
+        }
     }
 
-    private func installRestoreGuard(from outcome: RestoreOutcome) {
-        guard !outcome.isComplete else {
-            restoreGuard = nil
-            return
-        }
+    func recordRestoreOutcome(_ outcome: RestoreOutcome) {
         let protected = outcome.orphans.map {
-            RestoreGuard.Protected(window: $0.window, bundleId: $0.bundleId, baseline: $0.frame, saved: nil)
+            RestoreGuard.Protected(window: $0.window, bundleId: $0.bundleId, baseline: $0.frame, target: nil, saved: nil)
         } + outcome.drifted.map {
-            RestoreGuard.Protected(window: $0.window, bundleId: $0.saved.bundleId, baseline: $0.frame, saved: $0.saved)
+            RestoreGuard.Protected(window: $0.window, bundleId: $0.saved.bundleId, baseline: $0.frame,
+                                   target: $0.target, saved: $0.saved)
         }
-        restoreGuard = RestoreGuard(
-            profileKey: outcome.profileKey,
-            protected: protected,
-            carried: outcome.unresolved + outcome.drifted.map(\.saved),
-            expiresAt: now().addingTimeInterval(Constants.Timing.restoreGuardLifetime)
-        )
-        Log.snapshot.info("Restore guard: protecting \(outcome.unresolved.count + outcome.drifted.count) saved windows and \(protected.count) unplaced windows")
+        let carried = outcome.unresolved + outcome.drifted.map(\.saved)
+        let verified = outcome.verified.map(\.saved)
+        var state = restoreGuards[outcome.profileKey] ?? RestoreGuard(protected: [], carried: [], expiresAt: now())
+        state.carried.removeAll { verified.contains($0) || carried.contains($0) }
+        state.carried += carried
+        state.protected.removeAll { entry in
+            outcome.verified.contains { CFEqual($0.window, entry.window) || $0.saved == entry.saved }
+                || protected.contains { CFEqual($0.window, entry.window) || (entry.saved != nil && $0.saved == entry.saved) }
+                || (entry.saved == nil && !state.carried.contains { $0.bundleId == entry.bundleId })
+        }
+        state.protected += protected
+        if !carried.isEmpty {
+            state.expiresAt = now().addingTimeInterval(Constants.Timing.restoreGuardLifetime)
+        }
+        restoreGuards[outcome.profileKey] = state.carried.isEmpty && state.protected.isEmpty ? nil : state
     }
 
-    /// AX occasionally returns zero windows for individual apps (busy, mid-launch,
-    /// lock-screen edge). Overwriting the stored snapshot with such a capture would
-    /// permanently lose those apps' saved positions, so entries for apps that exist
-    /// in the stored snapshot but are entirely absent from this capture are carried
-    /// over. Apps present in the capture are always taken as-is.
-    private func merging(captured: LayoutSnapshot, into existing: LayoutSnapshot?) -> LayoutSnapshot {
-        guard let existing else { return captured }
-
-        let capturedBundleIds = Set(captured.windows.map(\.bundleId))
-        let filter = WindowFilter(configuration: configManager.configuration)
-        let preserved = existing.windows.filter { window in
-            !capturedBundleIds.contains(window.bundleId) && filter.allows(snapshot: window)
+    /// An automatic capture with fewer windows may be an incomplete AX response.
+    /// Replace only entries that can be identified confidently in such a capture.
+    private func merging(captured: [CapturedWindow], into previous: [WindowSnapshot], profileKey: String,
+                         force: Bool, incompleteBundleIds: Set<String>) -> [CapturedWindow] {
+        guard !previous.isEmpty else { return captured }
+        let identities = snapshotStore.identityElements(for: previous, profileKey: profileKey)
+        let oldByApp = Dictionary(grouping: zip(previous, identities).map { (window: $0.0, element: $0.1) }) {
+            $0.window.bundleId
         }
-        guard !preserved.isEmpty else { return captured }
+        let capturedByApp = Dictionary(grouping: captured) { $0.window.bundleId }
+        return Set(oldByApp.keys).union(capturedByApp.keys).flatMap { bundleId -> [CapturedWindow] in
+            let old = oldByApp[bundleId] ?? []
+            guard let current = capturedByApp[bundleId] else { return old }
+            guard !force, !old.isEmpty,
+                  current.count < old.count || incompleteBundleIds.contains(bundleId) else { return current }
+            return mergingPartialCapture(current, into: old)
+        }
+    }
 
-        Log.snapshot.info("Snapshot merge preserved \(preserved.count) windows from apps missing in this capture")
-        return LayoutSnapshot(
-            profileKey: captured.profileKey,
-            profileLabel: captured.profileLabel,
-            timestamp: captured.timestamp,
-            windows: LayoutSnapshotStore.sortedForSnapshot(captured.windows + preserved)
-        )
+    private func mergingPartialCapture(_ current: [CapturedWindow], into old: [CapturedWindow]) -> [CapturedWindow] {
+        var remaining = current
+        var merged = old
+        for index in old.indices {
+            guard let element = old[index].element,
+                  let byIdentity = remaining.firstIndex(where: { $0.element.map { CFEqual(element, $0) } == true })
+            else { continue }
+            merged[index] = remaining.remove(at: byIdentity)
+        }
+        // Match identity across the whole app before considering titles at all.
+        for index in old.indices where old[index].element == nil {
+            guard let title = old[index].window.windowTitle, !title.isEmpty,
+                  old.filter({ $0.window.windowTitle == title }).count == 1 else { continue }
+            let sameTitle = remaining.indices.filter {
+                remaining[$0].window.windowTitle == title && remaining[$0].window.appName == old[index].window.appName
+            }
+            if let match = sameTitle.first, sameTitle.count == 1 { merged[index] = remaining.remove(at: match) }
+        }
+        return merged
     }
 
     func restoreCurrentLayout() -> RestoreResult {
@@ -275,8 +315,6 @@ final class SnapshotService {
     private func restoreLayout(profileKey: String,
                                profileLabel: String,
                                successLogMessage: (LayoutSnapshot) -> String) -> RestoreResult {
-        // A new restore decides afresh which windows still need protecting.
-        restoreGuard = nil
         guard let snapshot = snapshotStore.load(profileKey: profileKey) else {
             snapshotStore.cancelRestore()
             return .missing(profileLabel: profileLabel)
@@ -298,7 +336,7 @@ final class SnapshotService {
             excludeAppMatchers: ruleApps,
             windowFilter: WindowFilter(configuration: configuration),
             completion: { [weak self] outcome in
-                self?.installRestoreGuard(from: outcome)
+                self?.recordRestoreOutcome(outcome)
             }
         )
         let message = successLogMessage(snapshot)

@@ -1,36 +1,100 @@
-# Zcreen
+<div align="right">
+
+[中文](./README.md) | **English**
+
+</div>
+
+<h1 align="center">Zcreen</h1>
 
 <p align="center">
-  <a href="https://github.com/chdendi/Zcreen/releases/latest">
-    <img src="https://img.shields.io/github/v/release/chdendi/Zcreen?style=flat-square&color=blue" alt="Latest Release">
-  </a>
-  <img src="https://img.shields.io/badge/platform-macOS%2013%2B-lightgrey?style=flat-square" alt="Platform">
-  <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License">
-  <a href="README.md">中文</a>
+  <strong>Plug in your monitor, and your windows return to their last positions.</strong><br/>
+  Zero-dependency native Swift macOS menu bar app for multi-screen window management.
 </p>
-
-**Plug in your monitor, and your windows return to their last positions.** Zcreen remembers and restores layouts for each screen setup.
 
 <p align="center">
+  <a href="https://github.com/chdendi/Zcreen/actions/workflows/test.yml">
+    <img src="https://github.com/chdendi/Zcreen/actions/workflows/test.yml/badge.svg" alt="Tests">
+  </a>
   <a href="https://github.com/chdendi/Zcreen/releases/latest">
-    <b>Download Latest DMG</b>
+    <img src="https://img.shields.io/github/v/release/chdendi/Zcreen?style=flat&color=blue" alt="Latest Release">
+  </a>
+  <img src="https://img.shields.io/badge/platform-macOS%2013%2B%20(Universal)-lightgrey?style=flat" alt="Platform">
+  <img src="https://img.shields.io/badge/dependencies-0-2ea44f?style=flat" alt="Zero Dependencies">
+  <a href="./LICENSE">
+    <img src="https://img.shields.io/badge/license-MIT-green?style=flat" alt="License: MIT">
   </a>
 </p>
+
+<p align="center">
+  <a href="https://github.com/chdendi/Zcreen/releases/latest"><strong>⬇️ Download Latest DMG (Signed & Notarized · Apple Silicon & Intel)</strong></a>
+</p>
+
+<!-- 📸 Add real product visuals under docs/img/ and uncomment:
+<p align="center">
+  <img src="docs/img/snap-bar-demo.gif" alt="Zcreen Snap Bar drag-to-snap demo" width="760" />
+</p>
+<p align="center">
+  <img src="docs/img/menu-bar-panel.png" alt="Zcreen menu bar panel" width="420" />
+</p>
+-->
 
 ---
 
-## Features
+## Core Capabilities
 
-### 1. Auto Save & Restore Window Layout
+| Feature | Details |
+|---------|---------|
+| **Auto Save & Restore Layouts** | Remembers exact window positions per physical screen combination using display UUIDs (with hardware fingerprint fallback); handles portrait screens, mixed resolutions, and arbitrary arrangements |
+| **Snap Bar — Drag to Layout** | Floating layout bar pops up at the top of the screen while dragging a window: **Full / Padded (80%) / ½ / ⅓ / ¼**, auto-vertical splits on portrait displays, 6pt smart gaps |
+| **Caffeinate** | One-click menu bar keep-awake (1h / 2h / 4h) with live countdown |
+| **Low Disk Space Warning** | Displays remaining volume capacity when the Home volume drops strictly below **10%** free (metadata only — no scanning or cleanup) |
+| **One-Click Feedback** | Open `Feedback` from the menu (or click the top-left Zcreen icon 5 times) to bundle the last 2 days of logs into a reviewable email draft |
 
-- Saves every window's exact position per screen combination
-- Identifies physical monitors by display UUID, falling back to a hardware fingerprint when unavailable
-- Restores the matching layout when displays reconnect
-- Portrait displays, mixed resolutions, any arrangement
+---
 
-### 2. Snap Bar — Drag to Layout
+## Engineering & Reliability Highlights
 
-Drag a window and a floating layout bar appears at the top. Release to snap:
+- **Pure Swift, zero third-party dependencies**: Built with Swift Package Manager (SwiftUI + AppKit + Accessibility API), distributed as a signed & Apple-notarized Universal Binary (`arm64` + `x86_64`).
+- **Wake & display-reconfiguration guards**: Multi-pass restore retries and incomplete-inventory protection prevent transient wake states from overwriting saved layouts; unresponsive apps enter a timed `unresponsiveUntil` backoff so one hung process never stalls main-thread AX enumeration.
+- **Signature-verified atomic auto-updates**: `UpdateInstaller` validates Bundle ID and Developer ID Team Identifier against the running app using Apple `SecRequirement` + strict all-architecture `SecStaticCodeCheckValidity`, staging replacements with automatic rollback.
+- **23 regression test suites**: Dependency-injected orchestrator, coordinate conversion, window matching, restore retry, disk/power monitors, and update staging verified on `macos-15` CI.
+
+```mermaid
+flowchart LR
+    EVT["Display Change / Wake<br/>(ScreenDetector + PowerStateMonitor)"]
+    ORCH["Orchestrator<br/>Debounce · Reconfig Guard · Auto-Save"]
+    WM["WindowManager (AXUIElement)<br/>Unresponsive Backoff · Completeness Check"]
+    MATCH["WindowMatcher + CoordinateConverter<br/>Display UUID / Fingerprint + Coords"]
+    STORE["LayoutSnapshotStore<br/>Per-Profile Layout Snapshots"]
+    UPD["AutoUpdater + UpdateInstaller<br/>SecRequirement Verified Atomic Swap"]
+
+    EVT --> ORCH
+    ORCH --> WM --> MATCH --> STORE
+    ORCH -.-> UPD
+```
+
+---
+
+## Install
+
+**Download (recommended)**: Grab the notarized DMG from [Releases](https://github.com/chdendi/Zcreen/releases/latest) → drag to `Applications` → launch → grant Accessibility permission.
+
+**Build from source**:
+
+```bash
+git clone https://github.com/chdendi/Zcreen.git && cd Zcreen
+make install
+```
+
+- **Requirements**: macOS 13+ (Ventura), Apple Silicon or Intel, Accessibility permission.
+- **Run tests**: `swift test`
+
+---
+
+<details>
+<summary><strong>Snap Bar Zones, Auto-Update Details & Troubleshooting</strong></summary>
+
+### Snap Bar Zones
 
 | Layout | Description |
 |--------|-------------|
@@ -40,64 +104,21 @@ Drag a window and a floating layout bar appears at the top. Release to snap:
 | **1/3** | Left / Center / Right |
 | **1/4** | Top-left / Top-right / Bottom-left / Bottom-right |
 
-- Portrait screens automatically switch to vertical splits
-- 6pt smart gaps between adjacent windows
+### Auto-Updates, Logs & Feedback
 
-### 3. Caffeinate — Keep Awake
+- **Auto-updates**: Verifies Bundle ID and Developer ID signing team before staging and swapping; rolls back on replacement or launch failure and keeps the previous bundle in `.ZcreenUpdate-*/Previous.app`. Ad-hoc source builds require manual updates.
+- **Logs & Feedback**: Click `Feedback` in the menu or click the top-left Zcreen icon **5 times** (≤ 2 seconds between clicks) to compose a report with up to 4 MB of recent logs (packaged only after confirmation). Raw logs live in `~/Library/Logs/Zcreen/zcreen-YYYYMMDD.log`; config and snapshots live under `~/.config/zcreen`.
 
-One-click prevent display sleep from the menu bar. Duration: 1h / 2h / 4h with countdown.
-
-### 4. Low Disk Space Warning
-
-When the local volume containing your Home folder has strictly less than **10%** available, the menu panel shows a warning and remaining capacity. It stays hidden at exactly 10%, above 10%, or when capacity is unknown. Capacity metadata refreshes at launch, on wake, when opening the panel, and every five minutes. The warning has no disk scanning or cleanup actions.
-
-### 5. Feedback
-
-Open the menu bar panel and click `Feedback`, or click the Zcreen icon at the top left **five times**, with no more than two seconds between clicks. Describe the problem and optionally attach logs from the last two days (up to 4 MB in total, taking the latest contents when truncated). Confirmation creates an email draft addressed to `hg.dendi@gmail.com`. Review the attachment, then click Send in your mail app.
-
-Logs may contain app names and window titles. They are packaged only after confirmation. If no compatible mail account is available, use `Open Package` to send the ZIP manually. `Logs` still opens the original log directory.
-
-Automatic updates verify the Bundle ID and Developer ID signing team, stage the complete replacement, and roll back if replacement or opening fails. Successful updates retain the previous app at `.ZcreenUpdate-*/Previous.app` beside the installed app. Ad-hoc signed source builds require manual updates.
-
-## Install
-
-**Download (recommended)**
-
-Grab the DMG from [Releases](https://github.com/chdendi/Zcreen/releases/latest) → drag to Applications → launch → grant Accessibility permission.
-
-**Build from source**
-
-```bash
-git clone https://github.com/chdendi/Zcreen.git && cd Zcreen
-make install
-```
-
-## Requirements
-
-- macOS 13+ (Ventura)
-- Apple Silicon or Intel
-- Accessibility permission (prompted on first launch)
-
-## Troubleshooting
+### Troubleshooting
 
 | Problem | Solution |
 |---------|----------|
-| Accessibility permission required | System Settings > Privacy & Security > Accessibility > add Zcreen |
-| Permission lost after rebuild | Each build changes the code signature; re-add in Accessibility settings |
-| Snap Bar not showing | Verify Accessibility permission is granted and restart the app |
+| Accessibility permission required | System Settings → Privacy & Security → Accessibility → add Zcreen |
+| Permission lost after rebuild | Rebuilding produces a new code signature; re-enable Zcreen in Accessibility |
+| Snap Bar not showing | Confirm Accessibility permission is granted and restart Zcreen |
 
-## Reporting Issues
-
-When filing an issue, please include:
-
-- macOS version, Zcreen version, and your screen count / arrangement
-- Reproduction steps, for example: "drag Xcode to the left 1/2 Snap Bar zone"
-- Logs from the few minutes around the issue
-
-Open logs from the menu bar: Zcreen → **Logs**. Log files live in `~/Library/Logs/Zcreen/` and are named like `zcreen-YYYYMMDD.log`.
-
-Hidden debug entry: open the menu and click the Zcreen icon in the top-left 5 times to reveal the config directory at `~/.config/zcreen`. If the issue is related to rules or snapshots, include the relevant config or snapshot files too.
+</details>
 
 ## License
 
-MIT
+[MIT](./LICENSE)

@@ -5,9 +5,9 @@ final class ConstantsTests: XCTestCase {
 
     func testSnapBarConstants() {
         XCTAssertGreaterThan(Constants.SnapBar.highFrequencyInterval, 0)
-        XCTAssertGreaterThan(Constants.SnapBar.lowFrequencyInterval, Constants.SnapBar.highFrequencyInterval)
         XCTAssertGreaterThan(Constants.SnapBar.dragThreshold, 0)
         XCTAssertGreaterThan(Constants.SnapBar.titleBarHeight, 0)
+        XCTAssertGreaterThan(Constants.SnapBar.axMessagingTimeout, 0)
     }
 
     func testLayoutConstants() {

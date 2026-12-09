@@ -24,6 +24,10 @@ struct QuickActionsSection: View {
                     }
                 }
 
+                actionButton(title: "Restore Previous Layout", icon: "clock.arrow.circlepath") {
+                    orchestrator.restorePreviousLayout()
+                }
+
                 HStack(spacing: 8) {
                     actionButton(
                         title: "Config File",

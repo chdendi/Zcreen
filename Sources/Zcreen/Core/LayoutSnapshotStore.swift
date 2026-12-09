@@ -85,23 +85,30 @@ class LayoutSnapshotStore: ObservableObject {
 
     @discardableResult
     func save(snapshot: LayoutSnapshot) -> Bool {
-        let fileURL = snapshotFileLocation(for: snapshot.profileKey)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-
         do {
-            let data = try encoder.encode(snapshot)
+            let data = try encode(snapshot)
             archiveCurrentVersion(profileKey: snapshot.profileKey, force: false)
-            try data.write(to: fileURL, options: .atomic)
-            cache[snapshot.profileKey] = snapshot
-            savedProfileCount = cache.count
+            try write(snapshot, data: data)
             Log.snapshot.info("Saved snapshot for '\(snapshot.profileLabel)' (\(snapshot.windows.count) windows)")
             return true
         } catch {
             Log.snapshot.error("Failed to save snapshot: \(error.localizedDescription)")
             return false
         }
+    }
+
+    private func write(_ snapshot: LayoutSnapshot, data: Data) throws {
+        let fileURL = snapshotFileLocation(for: snapshot.profileKey)
+        try data.write(to: fileURL, options: .atomic)
+        cache[snapshot.profileKey] = snapshot
+        savedProfileCount = cache.count
+    }
+
+    private func encode(_ snapshot: LayoutSnapshot) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(snapshot)
     }
 
     func load(profileKey: String) -> LayoutSnapshot? {
@@ -378,31 +385,73 @@ class LayoutSnapshotStore: ObservableObject {
 
     // MARK: - History
 
+    /// Promote the newest valid layout that differs from the active snapshot.
+    /// A manual save can have already archived a copy of the active layout.
+    func activatePreviousVersion(profileKey: String) throws -> Bool {
+        let current = cache[profileKey]
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        for version in historyVersions(in: historyDirectory(for: profileKey)).reversed() {
+            guard let data = try? Data(contentsOf: version),
+                  let snapshot = try? decoder.decode(LayoutSnapshot.self, from: data),
+                  snapshot.profileKey == profileKey, !snapshot.windows.isEmpty,
+                  snapshot.windows != current?.windows else { continue }
+
+            let stale = try archiveSnapshot(profileKey: profileKey, force: true, fallback: current)
+            try write(snapshot, data: data)
+            windowIdentities.removeValue(forKey: profileKey)
+            pruneHistory(stale)
+            Log.snapshot.info("Activated historical layout for '\(snapshot.profileLabel)'")
+            return true
+        }
+        return false
+    }
+
     /// Copies the current file for `profileKey` into `history/<hash>/` before it is replaced,
-    /// so one bad save can be rolled back by hand. Automatic overwrites are archived at most
+    /// so a bad save can be rolled back. Automatic overwrites are archived at most
     /// once per `minArchiveInterval`; `force` archives regardless (manual saves).
     func archiveCurrentVersion(profileKey: String, force: Bool) {
-        let source = snapshotFileLocation(for: profileKey)
-        let fileManager = FileManager.default
-        guard fileManager.fileExists(atPath: source.path) else { return }
-        let directory = historyDirectory(for: profileKey)
         do {
-            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-            var versions = historyVersions(in: directory)
-            if !force, let newest = versions.last,
-               let date = try? newest.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-               Date().timeIntervalSince(date) < Constants.SnapshotHistory.minArchiveInterval {
-                return
-            }
-            let destination = directory.appendingPathComponent("\(Self.historyFormatter.string(from: Date())).json")
-            guard !fileManager.fileExists(atPath: destination.path) else { return }
-            try fileManager.copyItem(at: source, to: destination)
-            versions.append(destination)
-            for stale in versions.dropLast(Constants.SnapshotHistory.maxVersions) {
-                try? fileManager.removeItem(at: stale)
-            }
+            pruneHistory(try archiveSnapshot(profileKey: profileKey, force: force))
         } catch {
             Log.snapshot.warning("Could not archive previous snapshot: \(error.localizedDescription)")
+        }
+    }
+
+    /// Returns versions that can be pruned once the caller has committed the new snapshot.
+    private func archiveSnapshot(profileKey: String, force: Bool, fallback: LayoutSnapshot? = nil) throws -> ArraySlice<URL> {
+        let source = snapshotFileLocation(for: profileKey)
+        let files = FileManager.default
+        let hasSource = files.fileExists(atPath: source.path)
+        guard hasSource || fallback != nil else { return [] }
+        let directory = historyDirectory(for: profileKey)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        let versions = historyVersions(in: directory)
+        let now = Date()
+        if !force, let newest = versions.last,
+           let date = try? newest.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+           now.timeIntervalSince(date) < Constants.SnapshotHistory.minArchiveInterval {
+            return []
+        }
+        let timestamp = Self.historyFormatter.string(from: now)
+        var destination = directory.appendingPathComponent("\(timestamp).json")
+        var sequence = 0
+        while files.fileExists(atPath: destination.path) {
+            sequence += 1
+            let suffix = String(format: "%04d", sequence)
+            destination = directory.appendingPathComponent("\(timestamp)-\(suffix).json")
+        }
+        if hasSource {
+            try files.copyItem(at: source, to: destination)
+        } else if let fallback {
+            try encode(fallback).write(to: destination, options: .atomic)
+        }
+        return versions.dropLast(Constants.SnapshotHistory.maxVersions - 1)
+    }
+
+    private func pruneHistory(_ stale: ArraySlice<URL>) {
+        for version in stale {
+            try? FileManager.default.removeItem(at: version)
         }
     }
 
@@ -416,7 +465,9 @@ class LayoutSnapshotStore: ObservableObject {
             at: directory, includingPropertiesForKeys: [.contentModificationDateKey]
         )) ?? []
         // Timestamped names sort chronologically.
-        return files.filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        return files.filter { $0.pathExtension == "json" }.sorted {
+            $0.deletingPathExtension().lastPathComponent < $1.deletingPathExtension().lastPathComponent
+        }
     }
 
     private static let historyFormatter: DateFormatter = {

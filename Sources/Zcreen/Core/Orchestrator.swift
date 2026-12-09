@@ -36,46 +36,16 @@ final class Orchestrator: ObservableObject {
     /// Launch rules that arrived while displays were changing; replayed once they settle.
     private var deferredAppLaunches: [(bundleId: String?, appName: String?)] = []
 
-    // MARK: - Wake-settle state machine
-    //
-    // After resume the orchestrator runs an adaptive debounce instead of a single
-    // fixed-delay restore. Two stages live inside one "wake-settle window":
-    //
-    //   awaitingFirstRestore — no restore yet. Each reconfig event re-arms the
-    //     debounce timer; if a profile matching `wakeSettleExpectedKey`
-    //     (= the pre-suspend profile) shows up, restore immediately. Otherwise we
-    //     wait at most `wakeSettleDelay` of silence (shorter when a display that was
-    //     not connected before suspend appears) before a best-effort restore against
-    //     whatever the detector currently reports. If no display event happened at all
-    //     and the topology is unchanged, macOS never moved anything: skip the restore.
-    //
-    //   awaitingExit (cooldown) — first restore has fired. Reconfig events are absorbed
-    //     (re-arm cooldown only) unless the profile drifts back to expected. When the
-    //     cooldown elapses we restore once more if the profile or the display geometry
-    //     changed since the last restore, or if a begin pulse interrupted that restore
-    //     before it finished; otherwise the window closes.
-    private enum WakeSettleStage {
-        case awaitingFirstRestore
-        case awaitingExit
-    }
-    /// Generation token for the wake-settle scheduler closure. Each new event
-    /// bumps it; queued closures only run if their captured generation still
-    /// matches, which gives us free cancellation of stale timers.
-    private var wakeSettleGeneration: UInt64 = 0
-    private var isInWakeSettleWindow: Bool = false
-    private var wakeSettleStage: WakeSettleStage = .awaitingFirstRestore
-    /// Profile key from before the suspend cycle, used as the heuristic target —
-    /// matching it short-circuits the debounce wait.
-    private var wakeSettleExpectedKey: String = ""
-    /// Last profile / geometry we restored to inside this wake-settle window.
-    private var wakeSettleLastRestoredKey: String = ""
-    private var wakeSettleLastRestoredFingerprint: String = ""
-    /// A begin pulse cancelled the cooldown restore (or its rule retries) before it finished.
-    private var wakeSettleRestoreInterrupted = false
-    /// Display state captured when the system suspended.
-    private var suspendProfileKey: String?
-    private var suspendFingerprint: String?
-    private var sawDisplayEventSinceSuspend = false
+    private lazy var wakeSettle = WakeSettleCoordinator(
+        screenDetector: screenDetector,
+        scheduleAfter: scheduleAfter,
+        restore: { [weak self] key in self?.handleScreenChange(newProfileKey: key) },
+        onSettled: { [weak self] in
+            guard let self else { return }
+            self.isScreenReconfiguring = false
+            self.didSettle()
+        }
+    )
 
     var autoApplyOnScreenChange: Bool {
         get { menuState.autoApplyOnScreenChange }
@@ -199,7 +169,7 @@ final class Orchestrator: ObservableObject {
 
     func saveCurrentLayout() {
         guard ensureAccessibilityPermission(promptIfNeeded: true) else { return }
-        guard !powerMonitor.isSuspended, !isInWakeSettleWindow, !isScreenReconfiguring else {
+        guard !powerMonitor.isSuspended, !wakeSettle.isActive, !isScreenReconfiguring else {
             lastAction = "Displays are changing. Wait for them to settle, then save again."
             return
         }
@@ -214,6 +184,31 @@ final class Orchestrator: ObservableObject {
 
         lastAction = snapshotService.restoreCurrentLayout().statusMessage
         _ = ruleApplyService.applyRulesIfAvailable()
+    }
+
+    func restorePreviousLayout() {
+        guard ensureAccessibilityPermission(promptIfNeeded: true) else { return }
+        guard !powerMonitor.isSuspended, !wakeSettle.isActive, !isScreenReconfiguring,
+              screenDetector.liveGeometryMatchesScreens() else {
+            lastAction = "Displays are changing. Wait for them to settle, then try again."
+            return
+        }
+
+        do {
+            guard try snapshotStore.activatePreviousVersion(profileKey: screenDetector.profileKey) else {
+                lastAction = "No previous layout for \(screenDetector.profileLabel)"
+                return
+            }
+            snapshotStore.cancelRestore()
+            ruleApplyService.cancelPendingWork()
+            screenSaveGeneration &+= 1
+            let result = snapshotService.restoreCurrentLayout(resetProtection: true)
+            lastAction = result.statusMessage
+            _ = ruleApplyService.applyRulesIfAvailable()
+        } catch {
+            lastAction = "Could not load the previous layout. Check the logs and retry."
+            Log.snapshot.error("Could not activate previous snapshot: \(error.localizedDescription)")
+        }
     }
 
     // MARK: - Post-change restore
@@ -272,18 +267,14 @@ final class Orchestrator: ObservableObject {
     private func handleSuspend() {
         // Windows are still where the user left them. Persist them now: periodic saves
         // stop while suspended, and the last one may be up to 15 seconds old.
-        if !isScreenReconfiguring, !isInWakeSettleWindow {
+        if !isScreenReconfiguring, !wakeSettle.isActive {
             _ = captureLayout(trigger: .suspend, force: false)
         }
-        suspendProfileKey = screenDetector.profileKey
-        suspendFingerprint = screenDetector.topologyFingerprint
-        sawDisplayEventSinceSuspend = false
+        wakeSettle.suspend()
 
         snapshotStore.cancelRestore()
         ruleApplyService.cancelPendingWork()
-        wakeSettleGeneration &+= 1
         screenSaveGeneration &+= 1
-        isInWakeSettleWindow = false
         isScreenReconfiguring = false
     }
 
@@ -293,149 +284,29 @@ final class Orchestrator: ObservableObject {
     /// - In wake-settle window → hand off to the state machine below.
     /// - Otherwise → run inline (historical behavior).
     func routeScreenChange(newProfileKey: String) {
-        noteDisplayEventIfSettling()
+        wakeSettle.noteDisplayEvent(isSuspended: powerMonitor.isSuspended)
         if powerMonitor.isSuspended {
             Log.screen.info("Screen change ignored: system suspended (profile=\(newProfileKey))")
             return
         }
-        if isInWakeSettleWindow {
-            handleScreenChangeInWakeSettle(newProfileKey: newProfileKey)
+        if wakeSettle.isActive {
+            wakeSettle.handleScreenChange(newProfileKey: newProfileKey)
             return
         }
         handleScreenChange(newProfileKey: newProfileKey)
     }
 
     func enterWakeSettleWindow() {
-        let expected = screenSessionService.previousProfileKey
-        Log.screen.info("Power: resumed — entering wake-settle window (expected=\(expected))")
-        isInWakeSettleWindow = true
-        wakeSettleStage = .awaitingFirstRestore
-        wakeSettleExpectedKey = expected
-        wakeSettleLastRestoredKey = ""
-        wakeSettleLastRestoredFingerprint = ""
-        wakeSettleRestoreInterrupted = false
-        armWakeSettleTimer(delay: Constants.Timing.wakeSettleDelay)
-    }
-
-    private func handleScreenChangeInWakeSettle(newProfileKey: String) {
-        switch wakeSettleStage {
-        case .awaitingFirstRestore:
-            if !wakeSettleExpectedKey.isEmpty, newProfileKey == wakeSettleExpectedKey {
-                Log.screen.info("Wake-settle: matched expected profile, restoring early (profile=\(newProfileKey))")
-                restoreInWakeSettle(profileKey: newProfileKey)
-            } else if hasDisplayMissingFromExpected(newProfileKey) {
-                // A display that was not there before suspend: a different desk, so the
-                // expected profile is not coming back. No point waiting the full timeout.
-                Log.screen.info("Wake-settle: new display set (have=\(newProfileKey) want=\(self.wakeSettleExpectedKey)) — short wait")
-                armWakeSettleTimer(delay: Constants.Timing.wakeSettleForeignDisplayDelay)
-            } else {
-                Log.screen.info("Wake-settle: awaiting expected (have=\(newProfileKey) want=\(self.wakeSettleExpectedKey)) — re-arm")
-                armWakeSettleTimer(delay: Constants.Timing.wakeSettleDelay)
-            }
-
-        case .awaitingExit:
-            // Drift back to the heuristic target → re-restore. The expected key
-            // can't be empty here (otherwise we never set lastRestoredKey to it),
-            // but the comparison still has to gate on lastRestored to avoid a
-            // pointless second restore to the same target.
-            if !wakeSettleExpectedKey.isEmpty,
-               newProfileKey == wakeSettleExpectedKey,
-               wakeSettleLastRestoredKey != wakeSettleExpectedKey {
-                Log.screen.info("Wake-settle cooldown: profile drifted back to expected — re-restoring")
-                restoreInWakeSettle(profileKey: newProfileKey)
-            } else {
-                // An echo or a transient flicker; absorb it. The cooldown exit check below
-                // catches geometry changes and interrupted restores once events stop.
-                Log.screen.info("Wake-settle cooldown: absorbing event (profile=\(newProfileKey) lastRestored=\(self.wakeSettleLastRestoredKey))")
-                armWakeSettleTimer(delay: Constants.Timing.wakeSettleCooldownDelay)
-            }
-        }
-    }
-
-    private func hasDisplayMissingFromExpected(_ profileKey: String) -> Bool {
-        guard !wakeSettleExpectedKey.isEmpty else { return false }
-        let expected = Set(wakeSettleExpectedKey.split(separator: "+"))
-        return profileKey.split(separator: "+").contains { !expected.contains($0) }
-    }
-
-    private func restoreInWakeSettle(profileKey: String) {
-        handleScreenChange(newProfileKey: profileKey)
-        wakeSettleLastRestoredKey = profileKey
-        wakeSettleLastRestoredFingerprint = screenDetector.topologyFingerprint
-        wakeSettleRestoreInterrupted = false
-        wakeSettleStage = .awaitingExit
-        armWakeSettleTimer(delay: Constants.Timing.wakeSettleCooldownDelay)
-    }
-
-    private func armWakeSettleTimer(delay: TimeInterval) {
-        wakeSettleGeneration &+= 1
-        let myGeneration = wakeSettleGeneration
-        let stage = wakeSettleStage
-
-        scheduleAfter(delay) { [weak self] in
-            guard let self else { return }
-            // Stale generation? A newer event re-armed; this closure is dead.
-            guard self.wakeSettleGeneration == myGeneration else { return }
-
-            switch stage {
-            case .awaitingFirstRestore:
-                let key = self.screenDetector.profileKey
-                if !self.sawDisplayEventSinceSuspend,
-                   key == self.suspendProfileKey,
-                   self.screenDetector.topologyFingerprint == self.suspendFingerprint {
-                    // Lock / unlock without any display change: windows never moved, and a
-                    // restore would only undo what the user did since unlocking.
-                    Log.screen.info("Wake-settle: displays unchanged since suspend — skipping restore")
-                    self.exitWakeSettleWindow()
-                    return
-                }
-                // Heuristic never matched within the timeout — best-effort restore
-                // against whatever the detector currently reports.
-                Log.screen.info("Wake-settle timeout: restoring against current profile=\(key)")
-                self.restoreInWakeSettle(profileKey: key)
-            case .awaitingExit:
-                // Cooldown may have absorbed a genuine change (a display plugged in, or the
-                // same displays settling on a different mode or arrangement), or a begin
-                // pulse may have cut the last restore short. Restore once more instead of
-                // exiting with a stale or half-finished layout.
-                let current = self.screenDetector.profileKey
-                let fingerprint = self.screenDetector.topologyFingerprint
-                let reason: String?
-                if current != self.wakeSettleLastRestoredKey {
-                    reason = "profile drifted to \(current)"
-                } else if fingerprint != self.wakeSettleLastRestoredFingerprint {
-                    reason = "display geometry changed"
-                } else if self.wakeSettleRestoreInterrupted {
-                    reason = "previous restore was interrupted"
-                } else {
-                    reason = nil
-                }
-                if !current.isEmpty, let reason {
-                    Log.screen.info("Wake-settle cooldown elapsed (\(reason)) — restoring before exit")
-                    self.restoreInWakeSettle(profileKey: current)
-                } else {
-                    Log.screen.info("Wake-settle cooldown elapsed — exiting wake-settle window")
-                    self.exitWakeSettleWindow()
-                }
-            }
-        }
-    }
-
-    private func exitWakeSettleWindow() {
-        isInWakeSettleWindow = false
-        isScreenReconfiguring = false
-        didSettle()
+        wakeSettle.begin(expected: screenSessionService.previousProfileKey)
     }
 
     /// Best-effort save of the current (pre-change) profile the moment a display
     /// reconfiguration is announced, while windows are still where the user left them.
     func handleScreenWillChange() {
-        noteDisplayEventIfSettling()
+        wakeSettle.noteDisplayEvent(isSuspended: powerMonitor.isSuspended)
         let interruptedRestore = snapshotStore.cancelRestore()
         let interruptedRules = ruleApplyService.cancelPendingWork()
-        if isInWakeSettleWindow, wakeSettleStage == .awaitingExit, interruptedRestore || interruptedRules {
-            wakeSettleRestoreInterrupted = true
-        }
+        if interruptedRestore || interruptedRules { wakeSettle.noteRestoreInterrupted() }
         screenSaveGeneration &+= 1
         guard !isScreenReconfiguring else {
             lastReconfigActivityAt = now()
@@ -482,12 +353,6 @@ final class Orchestrator: ObservableObject {
         lastReconfigActivityAt = now()
     }
 
-    private func noteDisplayEventIfSettling() {
-        if powerMonitor.isSuspended || isInWakeSettleWindow {
-            sawDisplayEventSinceSuspend = true
-        }
-    }
-
     /// Displays finished changing and saves are allowed again.
     private func didSettle() {
         guard !deferredAppLaunches.isEmpty else { return }
@@ -513,7 +378,7 @@ final class Orchestrator: ObservableObject {
     }
 
     func handleAppLaunch(bundleId: String?, appName: String?) {
-        if powerMonitor.isSuspended || isScreenReconfiguring || isInWakeSettleWindow {
+        if powerMonitor.isSuspended || isScreenReconfiguring || wakeSettle.isActive {
             // Moving windows now would race the display change; apply the rule once it settles.
             if !deferredAppLaunches.contains(where: { $0.bundleId == bundleId && $0.appName == appName }) {
                 deferredAppLaunches.append((bundleId, appName))
@@ -563,7 +428,7 @@ final class Orchestrator: ObservableObject {
                   self.screenDetector.profileKey == profileKey else { return }
             if trigger == .screenChange, self.isScreenReconfiguring {
                 self.isScreenReconfiguring = false
-                if !self.isInWakeSettleWindow { self.didSettle() }
+                if !self.wakeSettle.isActive { self.didSettle() }
             }
             self.autoSaveCurrentLayout(trigger: trigger)
         }
@@ -586,7 +451,7 @@ final class Orchestrator: ObservableObject {
 
     private func saveBlockReason() -> String? {
         if powerMonitor.isSuspended { return "system suspended" }
-        if isInWakeSettleWindow { return "settling after wake" }
+        if wakeSettle.isActive { return "settling after wake" }
         guard isScreenReconfiguring else { return nil }
         if let lastActivity = lastReconfigActivityAt,
            now().timeIntervalSince(lastActivity) > Constants.Timing.reconfigWatchdogDelay {

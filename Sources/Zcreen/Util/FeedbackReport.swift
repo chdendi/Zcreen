@@ -24,6 +24,9 @@ struct FeedbackReport {
 }
 
 struct FeedbackReportBuilder {
+    private static let directoryPrefix = "Zcreen-feedback-"
+    private static let retention: TimeInterval = 7 * 86_400
+
     let logsDirectory: URL
     let outputDirectory: URL
     let version: String
@@ -33,7 +36,7 @@ struct FeedbackReportBuilder {
     func build(description: String, includeLogs: Bool, now: Date = Date()) throws -> FeedbackReport {
         let text = description.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw FeedbackError.emptyDescription }
-        let directory = outputDirectory.appendingPathComponent("Zcreen-feedback-\(UUID().uuidString)")
+        let directory = outputDirectory.appendingPathComponent(Self.directoryPrefix + UUID().uuidString)
         let content = directory.appendingPathComponent("Feedback")
         try FileManager.default.createDirectory(at: content, withIntermediateDirectories: true)
         do {
@@ -79,11 +82,32 @@ struct FeedbackReportBuilder {
             try zip.run()
             zip.waitUntilExit()
             guard zip.terminationStatus == 0 else { throw FeedbackError.archiveFailed }
+            pruneExpiredPackages(before: now.addingTimeInterval(-Self.retention), keeping: directory)
             return FeedbackReport(directory: directory, archive: archive, subject: "Zcreen feedback (\(version))",
                                   body: body, attachedLogCount: count)
         } catch {
             try? FileManager.default.removeItem(at: directory)
             throw error
+        }
+    }
+
+    private func pruneExpiredPackages(before cutoff: Date, keeping current: URL) {
+        let files = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        guard let entries = try? files.contentsOfDirectory(at: outputDirectory,
+                                                           includingPropertiesForKeys: Array(keys)) else { return }
+        for entry in entries where entry.lastPathComponent != current.lastPathComponent {
+            let name = entry.lastPathComponent
+            guard name.hasPrefix(Self.directoryPrefix),
+                  UUID(uuidString: String(name.dropFirst(Self.directoryPrefix.count))) != nil,
+                  let values = try? entry.resourceValues(forKeys: keys),
+                  values.isDirectory == true, values.isSymbolicLink == false,
+                  let modified = values.contentModificationDate, modified < cutoff else { continue }
+            do {
+                try files.removeItem(at: entry)
+            } catch {
+                Log.general.warning("Could not remove an expired feedback package: \(error.localizedDescription)")
+            }
         }
     }
 

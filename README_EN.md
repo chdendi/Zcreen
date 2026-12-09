@@ -27,6 +27,7 @@
 - Identifies physical monitors by display UUID, falling back to a hardware fingerprint when unavailable
 - Restores the matching layout when displays reconnect
 - Portrait displays, mixed resolutions, any arrangement
+- Use **Restore Previous Layout** to recover the previous saved layout for the current display setup
 
 ### 2. Snap Bar — Drag to Layout
 
@@ -56,6 +57,8 @@ When the local volume containing your Home folder has strictly less than **10%**
 Open the menu bar panel and click `Feedback`, or click the Zcreen icon at the top left **five times**, with no more than two seconds between clicks. Describe the problem and optionally attach logs from the last two days (up to 4 MB in total, taking the latest contents when truncated). Confirmation creates an email draft addressed to `hg.dendi@gmail.com`. Review the attachment, then click Send in your mail app.
 
 Logs may contain app names and window titles. They are packaged only after confirmation. If no compatible mail account is available, use `Open Package` to send the ZIP manually. `Logs` still opens the original log directory.
+
+Creating a feedback package removes local feedback packages older than seven days.
 
 Zcreen checks for updates every 24 hours. You can also click **Check for Updates** in the menu bar. It verifies the new app's Bundle ID and Developer ID signing team before installing and rolls back if replacement or opening fails. A successful update keeps one previous version at `.ZcreenUpdate-*/Previous.app` beside the installed app. Ad-hoc signed source builds require manual updates.
 

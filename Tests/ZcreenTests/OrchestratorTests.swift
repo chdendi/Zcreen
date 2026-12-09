@@ -827,6 +827,39 @@ final class OrchestratorTests: XCTestCase {
         XCTAssertEqual(snapshotStore.restoreCallCount, 0)
     }
 
+    func testRestorePreviousLayoutUsesPromotedSnapshotAndWaitsForStableDisplays() {
+        let root = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let screen = makeScreen()
+        let detector = makeScreenDetector(screen: screen, profileKey: "desk", profileLabel: "Desk")
+        let manager = TestWindowManager()
+        manager.windowsByBundle["com.test.app"] = [makeWindowInfo(
+            bundleId: "com.test.app", title: "Editor", frame: CGRect(x: 300, y: 200, width: 600, height: 400),
+            appName: "Test App"
+        )]
+        let store = LayoutSnapshotStore(snapshotDirectory: root.appendingPathComponent("snapshots"), loadExisting: false,
+                                       scheduleAfter: { _, _ in }, runningBundleIds: { ["com.test.app"] })
+        let previous = makeLayoutSnapshot(profileKey: "desk", profileLabel: "Desk", titles: ["Editor"])
+        let current = makeLayoutSnapshot(profileKey: "desk", profileLabel: "Desk", titles: ["Other"])
+        XCTAssertTrue(store.save(snapshot: previous))
+        XCTAssertTrue(store.save(snapshot: current))
+        let orchestrator = makeOrchestrator(screenDetector: detector,
+            configManager: ConfigManager(loadFromDisk: false, configDirectory: root.appendingPathComponent("config")),
+            windowManager: manager, snapshotStore: store)
+
+        detector.setStateForTesting(screens: [screen], profileKey: "desk", profileLabel: "Desk",
+            liveGeometry: [.init(displayID: screen.displayID, frame: CGRect(x: 0, y: 0, width: 400, height: 300))])
+        orchestrator.restorePreviousLayout()
+        XCTAssertTrue(manager.movedFrames.isEmpty)
+        XCTAssertEqual(store.load(profileKey: "desk")?.windows, current.windows)
+
+        detector.setStateForTesting(screens: [screen], profileKey: "desk", profileLabel: "Desk")
+        orchestrator.restorePreviousLayout()
+        XCTAssertEqual(orchestrator.lastAction, "Restoring layout for Desk")
+        XCTAssertEqual(store.load(profileKey: "desk")?.windows, previous.windows)
+        XCTAssertEqual(manager.movedFrames.count, 1)
+    }
+
     func testApplyAllRulesSupportsNameContainsMatcher() {
         let screen = makeScreen()
         let detector = makeScreenDetector(screen: screen, profileKey: "main-profile", profileLabel: "Main")

@@ -312,6 +312,35 @@ final class LayoutSnapshotStoreTests: XCTestCase {
         XCTAssertEqual(count, Constants.SnapshotHistory.maxVersions)
     }
 
+    func testRestoringPreviousVersionSkipsInvalidAndDuplicateArchivesAndKeepsCurrentLayout() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LayoutSnapshotStore(snapshotDirectory: directory, loadExisting: false)
+        func layout(_ title: String, profile: String = "desk") -> LayoutSnapshot {
+            LayoutSnapshot(profileKey: profile, profileLabel: "Desk", timestamp: Date(),
+                windows: [makeWindowSnapshot(bundleId: "com.test.app", appName: "Test", title: title)])
+        }
+
+        let earlier = layout("Earlier")
+        let current = layout("Current")
+        XCTAssertTrue(store.save(snapshot: earlier))
+        XCTAssertTrue(store.save(snapshot: current))
+        store.archiveCurrentVersion(profileKey: "desk", force: true)
+        let history = store.historyDirectory(for: "desk")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(layout("Other", profile: "other")).write(to: history.appendingPathComponent("9998.json"))
+        try Data("not a snapshot".utf8).write(to: history.appendingPathComponent("9999.json"))
+
+        XCTAssertTrue(try store.activatePreviousVersion(profileKey: "desk"))
+        XCTAssertEqual(store.load(profileKey: "desk")?.windows, earlier.windows)
+        let reloaded = LayoutSnapshotStore(snapshotDirectory: directory)
+        XCTAssertEqual(reloaded.load(profileKey: "desk")?.windows, earlier.windows)
+        XCTAssertTrue(try reloaded.activatePreviousVersion(profileKey: "desk"))
+        XCTAssertEqual(reloaded.load(profileKey: "desk")?.windows, current.windows)
+        XCTAssertFalse(try reloaded.activatePreviousVersion(profileKey: "other"))
+    }
+
     func testCaptureLayoutKeepsElementsAlignedWithSortedWindows() {
         let zed = makeWindowInfo(bundleId: "com.z.app", appName: "Z", title: "Z", frame: CGRect(x: 0, y: 40, width: 600, height: 400))
         let alpha = makeWindowInfo(bundleId: "com.a.app", appName: "A", title: "A", frame: CGRect(x: 0, y: 40, width: 600, height: 400))

@@ -38,7 +38,7 @@ final class SnapshotServiceTests: XCTestCase {
     }
 
     func testMissingRuleManagedAppKeepsItsSavedGeometry() {
-        let fixture = makeFixture(configuration: Configuration(version: 1, debounceMs: nil, screens: nil,
+        let fixture = makeFixture(configuration: Configuration(version: 1, screens: nil,
             rules: [Rule(app: AppMatcher(bundleId: "com.test.b", nameContains: nil),
                          targetScreen: "main", profileOverrides: nil)], profiles: nil, windowFilter: nil))
         let windowA = makeWindow(bundleId: "com.test.a", title: "A", x: 10)
@@ -153,7 +153,6 @@ final class SnapshotServiceTests: XCTestCase {
         let fixture = makeFixture(
             configuration: Configuration(
                 version: 1,
-                debounceMs: 500,
                 screens: nil,
                 rules: [
                     Rule(
@@ -307,7 +306,7 @@ final class SnapshotServiceTests: XCTestCase {
     // MARK: - Fixture
 
     private func configurationExcludingAppB() -> Configuration {
-        Configuration(version: 1, debounceMs: nil, screens: nil, rules: nil, profiles: nil,
+        Configuration(version: 1, screens: nil, rules: nil, profiles: nil,
             windowFilter: WindowFilterConfig(excludedApps: [AppMatcher(bundleId: "com.test.b", nameContains: nil)],
                 excludedRoles: nil, excludedSubroles: nil, minWidth: nil, minHeight: nil, excludeMinimized: nil))
     }

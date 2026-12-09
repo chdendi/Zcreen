@@ -31,9 +31,6 @@ struct SettingsSection: View {
                 )
             }
             .padding(.vertical, 4)
-            .onChange(of: launchAtLogin) { newValue in
-                LoginItemManager.setEnabled(newValue)
-            }
         }
     }
 

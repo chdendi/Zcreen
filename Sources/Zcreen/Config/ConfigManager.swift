@@ -22,6 +22,8 @@ final class ConfigManager: ObservableObject {
     private let configDir: URL
     private let configFileURL: URL
     private var fileMonitor: DispatchSourceFileSystemObject?
+    private var directoryMonitor: DispatchSourceFileSystemObject?
+    private var pendingReload: DispatchWorkItem?
 
     var hasConfigFile: Bool {
         FileManager.default.fileExists(atPath: configFileURL.path)
@@ -43,28 +45,26 @@ final class ConfigManager: ObservableObject {
         // Ensure directory exists (needed for snapshots)
         try? FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
 
-        // Load config file if it exists (optional — app works without it)
-        if loadFromDisk, FileManager.default.fileExists(atPath: configFileURL.path) {
-            loadConfig()
-            watchConfigFile()
-        }
+        if loadFromDisk { reload() }
     }
 
     deinit {
+        pendingReload?.cancel()
         fileMonitor?.cancel()
+        directoryMonitor?.cancel()
     }
 
     func reload() {
-        if FileManager.default.fileExists(atPath: configFileURL.path) {
-            loadConfig()
-            if fileMonitor == nil { watchConfigFile() }
-        }
+        pendingReload?.cancel()
+        pendingReload = nil
+        watchConfigDirectory()
+        watchConfigFile()
+        if hasConfigFile { loadConfig() }
     }
 
     func createExampleConfig() {
         let example = Configuration(
             version: 1,
-            debounceMs: 500,
             screens: [
                 ScreenAlias(alias: "dell-portrait", nameContains: "U2723QE"),
                 ScreenAlias(alias: "dell-main", nameContains: "UP2720Q"),
@@ -97,8 +97,7 @@ final class ConfigManager: ObservableObject {
         do {
             let data = try encoder.encode(example)
             try data.write(to: configFileURL)
-            loadConfig()
-            watchConfigFile()
+            reload()
             Log.config.info("Example config created at \(self.configFileURL.path)")
         } catch {
             Log.config.error("Failed to create example config: \(error.localizedDescription)")
@@ -108,11 +107,6 @@ final class ConfigManager: ObservableObject {
     func openConfigInEditor() {
         if !hasConfigFile { createExampleConfig() }
         NSWorkspace.shared.open(configFileURL)
-    }
-
-    func openConfigDirectory() {
-        try? FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
-        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: configDir.path)
     }
 
     func openSnapshotsDirectory() {
@@ -324,29 +318,53 @@ final class ConfigManager: ObservableObject {
         return path
     }
 
-    private func watchConfigFile() {
-        fileMonitor?.cancel()
-
-        let fd = open(configFileURL.path, O_EVTONLY)
-        guard fd >= 0 else { return }
-
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .rename],
-            queue: .main
-        )
-
+    private func watchConfigDirectory() {
+        guard directoryMonitor == nil, let source = makeMonitor(for: configDir, events: .write) else { return }
         source.setEventHandler { [weak self] in
-            Log.config.info("Config file changed, reloading...")
-            DispatchQueue.main.asyncAfter(deadline: .now() + Constants.Timing.configReloadDelay) {
-                self?.loadConfig()
-                // Re-register monitor to handle atomic writes (rename + create new file)
-                self?.watchConfigFile()
-            }
+            guard let self, self.fileMonitor == nil else { return }
+            self.watchConfigFile()
+            if self.fileMonitor != nil { self.scheduleConfigReload() }
         }
-
-        source.setCancelHandler { close(fd) }
+        directoryMonitor = source
         source.resume()
+    }
+
+    private func watchConfigFile() {
+        let replacementEvents: DispatchSource.FileSystemEvent = [.rename, .delete, .revoke]
+        guard fileMonitor == nil,
+              let source = makeMonitor(for: configFileURL, events: [.write, .extend, replacementEvents]) else { return }
+        source.setEventHandler { [weak self] in
+            guard let self, let monitor = self.fileMonitor else { return }
+            if !monitor.data.intersection(replacementEvents).isEmpty {
+                // An atomic save replaces the watched inode. Watch the new one before reloading.
+                monitor.cancel()
+                self.fileMonitor = nil
+                self.watchConfigFile()
+            }
+            self.scheduleConfigReload()
+        }
         fileMonitor = source
+        source.resume()
+    }
+
+    private func makeMonitor(for url: URL, events: DispatchSource.FileSystemEvent) -> DispatchSourceFileSystemObject? {
+        let fd = open(url.path, O_EVTONLY)
+        guard fd >= 0 else { return nil }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: events, queue: .main)
+        source.setCancelHandler { close(fd) }
+        return source
+    }
+
+    private func scheduleConfigReload() {
+        pendingReload?.cancel()
+        let reload = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingReload = nil
+            guard self.hasConfigFile else { return }
+            Log.config.info("Config file changed, reloading...")
+            self.loadConfig()
+        }
+        pendingReload = reload
+        DispatchQueue.main.asyncAfter(deadline: .now() + Constants.Timing.configReloadDelay, execute: reload)
     }
 }

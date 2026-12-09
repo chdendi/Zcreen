@@ -7,7 +7,7 @@ final class RuleEngineTests: XCTestCase {
 
     private func makeConfig(rules: [Rule], screens: [ScreenAlias]? = nil,
                             profiles: [String: ProfileDef]? = nil) -> Configuration {
-        Configuration(version: 1, debounceMs: 500, screens: screens, rules: rules, profiles: profiles, windowFilter: nil)
+        Configuration(version: 1, screens: screens, rules: rules, profiles: profiles, windowFilter: nil)
     }
 
     func testMatchRulesReturnsMatchesForBundleId() {

@@ -7,7 +7,6 @@ final class ConfigurationTests: XCTestCase {
         let config = Configuration.empty
         XCTAssertTrue(config.effectiveRules.isEmpty)
         XCTAssertEqual(config.version, 1)
-        XCTAssertEqual(config.debounceMilliseconds, 500)
     }
 
     func testEffectiveRulesReturnsRules() {
@@ -15,18 +14,8 @@ final class ConfigurationTests: XCTestCase {
             Rule(app: AppMatcher(bundleId: "com.test", nameContains: nil),
                  targetScreen: "main", profileOverrides: nil)
         ]
-        let config = Configuration(version: 1, debounceMs: nil, screens: nil, rules: rules, profiles: nil, windowFilter: nil)
+        let config = Configuration(version: 1, screens: nil, rules: rules, profiles: nil, windowFilter: nil)
         XCTAssertEqual(config.effectiveRules.count, 1)
-    }
-
-    func testDebounceDefaultsTo500() {
-        let config = Configuration(version: 1, debounceMs: nil, screens: nil, rules: nil, profiles: nil, windowFilter: nil)
-        XCTAssertEqual(config.debounceMilliseconds, 500)
-    }
-
-    func testDebounceCustomValue() {
-        let config = Configuration(version: 1, debounceMs: 1000, screens: nil, rules: nil, profiles: nil, windowFilter: nil)
-        XCTAssertEqual(config.debounceMilliseconds, 1000)
     }
 
     func testScreenAliasLookup() {
@@ -34,7 +23,7 @@ final class ConfigurationTests: XCTestCase {
             ScreenAlias(alias: "macbook", nameContains: "Built-in"),
             ScreenAlias(alias: "dell", nameContains: "U2723QE"),
         ]
-        let config = Configuration(version: 1, debounceMs: nil, screens: screens, rules: nil, profiles: nil, windowFilter: nil)
+        let config = Configuration(version: 1, screens: screens, rules: nil, profiles: nil, windowFilter: nil)
 
         XCTAssertEqual(config.screenAlias(for: "Built-in Retina Display"), "macbook")
         XCTAssertEqual(config.screenAlias(for: "DELL U2723QE"), "dell")
@@ -46,7 +35,7 @@ final class ConfigurationTests: XCTestCase {
             "2-screen": ProfileDef(screenCount: 2),
             "3-screen": ProfileDef(screenCount: 3),
         ]
-        let config = Configuration(version: 1, debounceMs: nil, screens: nil, rules: nil, profiles: profiles, windowFilter: nil)
+        let config = Configuration(version: 1, screens: nil, rules: nil, profiles: profiles, windowFilter: nil)
 
         XCTAssertEqual(config.profileName(for: 2), "2-screen")
         XCTAssertEqual(config.profileName(for: 3), "3-screen")
@@ -65,7 +54,7 @@ final class ConfigurationTests: XCTestCase {
         XCTAssertEqual(rule.resolvedTargetScreen(for: nil), "main")
     }
 
-    func testConfigDecodingFromJSON() throws {
+    func testConfigDecodingIgnoresLegacyDebounceField() throws {
         let json = """
         {
             "version": 1,
@@ -80,10 +69,11 @@ final class ConfigurationTests: XCTestCase {
 
         let config = try JSONDecoder().decode(Configuration.self, from: Data(json.utf8))
         XCTAssertEqual(config.version, 1)
-        XCTAssertEqual(config.debounceMilliseconds, 300)
         XCTAssertEqual(config.screens?.count, 1)
         XCTAssertEqual(config.effectiveRules.count, 1)
         XCTAssertEqual(config.effectiveRules.first?.app.bundleId, "com.apple.Safari")
+        let encoded = try JSONEncoder().encode(config)
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("debounceMs"))
     }
 
     func testConfigDecodesWindowFilter() throws {

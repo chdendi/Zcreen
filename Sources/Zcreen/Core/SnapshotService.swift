@@ -292,8 +292,11 @@ final class SnapshotService {
         return merged
     }
 
-    func restoreCurrentLayout() -> RestoreResult {
-        restoreLayout(
+    func restoreCurrentLayout(resetProtection: Bool = false) -> RestoreResult {
+        if resetProtection {
+            restoreGuards.removeValue(forKey: screenSession.currentProfileKey)
+        }
+        return restoreLayout(
             profileKey: screenSession.currentProfileKey,
             profileLabel: screenSession.currentProfileLabel,
             successLogMessage: { snapshot in

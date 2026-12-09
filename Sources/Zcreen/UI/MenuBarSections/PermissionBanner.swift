@@ -1,14 +1,9 @@
 import SwiftUI
 
 struct PermissionBanner: View {
-    @Binding var accessibilityOK: Bool
-
     var body: some View {
         Button {
             AccessibilityHelper.openAccessibilitySettings()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                accessibilityOK = AccessibilityHelper.isTrusted
-            }
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")

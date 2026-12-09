@@ -20,15 +20,10 @@ struct WindowFilterConfig: Codable {
 
 struct Configuration: Codable {
     let version: Int
-    let debounceMs: Int?
     let screens: [ScreenAlias]?
     let rules: [Rule]?
     let profiles: [String: ProfileDef]?
     let windowFilter: WindowFilterConfig?
-
-    var debounceMilliseconds: Int {
-        debounceMs ?? 500
-    }
 
     var effectiveRules: [Rule] {
         rules ?? []
@@ -45,7 +40,6 @@ struct Configuration: Codable {
     /// Zero-config default: no rules, no screen aliases. Snapshots work automatically.
     static let empty = Configuration(
         version: 1,
-        debounceMs: 500,
         screens: nil,
         rules: nil,
         profiles: nil,

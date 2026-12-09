@@ -36,7 +36,7 @@ final class FeedbackController: NSObject, ObservableObject, NSSharingServiceDele
             outputDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ZcreenFeedback"),
             version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev",
             systemVersion: ProcessInfo.processInfo.operatingSystemVersionString)
-        FileLogSink.shared.flush {
+        FileLogSink.shared.flush { [weak self] in
             do {
                 let report = try builder.build(description: description, includeLogs: logs)
                 DispatchQueue.main.async { [weak self] in

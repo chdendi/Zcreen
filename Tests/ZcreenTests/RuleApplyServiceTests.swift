@@ -309,7 +309,7 @@ final class RuleApplyServiceTests: XCTestCase {
         detector.setStateForTesting(screens: screens, profileKey: "desk", profileLabel: "Desk")
         let config = ConfigManager(loadFromDisk: false, configDirectory: temporaryDirectory())
         config.setStateForTesting(configuration: Configuration(
-            version: 1, debounceMs: nil,
+            version: 1,
             screens: [ScreenAlias(alias: "portrait", nameContains: "U2723QE")],
             rules: [Rule(app: AppMatcher(bundleId: bundleId, nameContains: nil),
                          targetScreen: "portrait", profileOverrides: nil)],

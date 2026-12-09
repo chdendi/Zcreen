@@ -45,8 +45,9 @@
 | Feature | Details |
 |---------|---------|
 | **Auto Save & Restore Layouts** | Remembers exact window positions per physical screen combination using display UUIDs (with hardware fingerprint fallback); handles portrait screens, mixed resolutions, and arbitrary arrangements |
+| **Previous Layout** | Use **Restore Previous Layout** to recover the previous saved layout for the current display setup |
 | **Snap Bar — Drag to Layout** | Floating layout bar pops up at the top of the screen while dragging a window: **Full / Padded (80%) / ½ / ⅓ / ¼**, auto-vertical splits on portrait displays, 6pt smart gaps |
-| **Caffeinate** | One-click menu bar keep-awake (1h / 2h / 4h) with live countdown |
+| **Caffeinate** | Keep the display awake for 1h / 2h / 4h, or choose **∞** to keep it awake until you click **Stop** or quit Zcreen |
 | **Low Disk Space Warning** | Displays remaining volume capacity when the Home volume drops strictly below **10%** free (metadata only — no scanning or cleanup) |
 | **One-Click Feedback** | Open `Feedback` from the menu (or click the top-left Zcreen icon 5 times) to bundle the last 2 days of logs into a reviewable email draft |
 
@@ -106,8 +107,8 @@ make install
 
 ### Auto-Updates, Logs & Feedback
 
-- **Auto-updates**: Verifies Bundle ID and Developer ID signing team before staging and swapping; rolls back on replacement or launch failure and keeps the previous bundle in `.ZcreenUpdate-*/Previous.app`. Ad-hoc source builds require manual updates.
-- **Logs & Feedback**: Click `Feedback` in the menu or click the top-left Zcreen icon **5 times** (≤ 2 seconds between clicks) to compose a report with up to 4 MB of recent logs (packaged only after confirmation). Raw logs live in `~/Library/Logs/Zcreen/zcreen-YYYYMMDD.log`; config and snapshots live under `~/.config/zcreen`.
+- **Auto-updates**: Checks every 24 hours or when you click **Check for Updates**. Verifies Bundle ID and Developer ID signing team before staging and swapping; rolls back on replacement or launch failure and keeps only the previous bundle in `.ZcreenUpdate-*/Previous.app`. Ad-hoc source builds require manual updates.
+- **Logs & Feedback**: Click `Feedback` in the menu or click the top-left Zcreen icon **5 times** (≤ 2 seconds between clicks) to compose a report with up to 4 MB of recent logs (packaged only after confirmation). Raw logs live in `~/Library/Logs/Zcreen/zcreen-YYYYMMDD.log`; config and snapshots live under `~/.config/zcreen`. Open them from **Logs**, **Config File**, or **Snapshots** in the menu. Logs may contain app names and window titles. Creating a feedback package removes local feedback packages older than seven days.
 
 ### Troubleshooting
 

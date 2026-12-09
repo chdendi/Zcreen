@@ -5,7 +5,7 @@ enum LoginItemManager {
         SMAppService.mainApp.status == .enabled
     }
 
-    static func setEnabled(_ enabled: Bool) {
+    static func setEnabled(_ enabled: Bool) -> Bool {
         do {
             if enabled {
                 try SMAppService.mainApp.register()
@@ -17,5 +17,6 @@ enum LoginItemManager {
         } catch {
             Log.general.error("Failed to update login item: \(error.localizedDescription)")
         }
+        return isEnabled
     }
 }

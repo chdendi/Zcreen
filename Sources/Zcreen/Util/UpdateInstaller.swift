@@ -14,6 +14,25 @@ struct UpdateInstaller {
         self.validate = validate
     }
 
+    static func extractApp(from archive: URL, into directory: URL) throws -> URL {
+        let ditto = Process()
+        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        ditto.arguments = ["-x", "-k", archive.path, directory.path]
+        ditto.standardInput = FileHandle.nullDevice
+        ditto.standardOutput = FileHandle.nullDevice
+        ditto.standardError = FileHandle.nullDevice
+        try ditto.run()
+        ditto.waitUntilExit()
+        guard ditto.terminationStatus == 0 else { throw InstallerError.extractionFailed }
+
+        let app = directory.appendingPathComponent("Zcreen.app", isDirectory: true)
+        guard let values = try? app.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              values.isDirectory == true, values.isSymbolicLink == false else {
+            throw InstallerError.noAppFound
+        }
+        return app
+    }
+
     func prepare(newApp: URL, currentApp: URL) throws -> PreparedUpdate {
         try validate(newApp, currentApp)
         let directory = currentApp.deletingLastPathComponent().appendingPathComponent(".ZcreenUpdate-\(UUID().uuidString)")
@@ -62,7 +81,7 @@ struct UpdateInstaller {
     }
 
     // Paths are passed as positional arguments, never interpolated into shell code.
-    // Keep the previous signed app as a recovery copy after a successful update.
+    // Keep the previous signed app as a recovery copy and prune older copies after success.
     static let replacementScript = """
     #!/bin/bash
     set -euo pipefail
@@ -75,6 +94,8 @@ struct UpdateInstaller {
     ready="$6"
     opener="$7"
     [[ "$pid" =~ ^[0-9]+$ && -d "$current" && -d "$replacement" && ! -e "$backup" ]] || exit 1
+    staging="${backup%/*}"
+    installing="$staging/Installing"
     moved_original=0
     rollback() {
       status=$?
@@ -84,9 +105,27 @@ struct UpdateInstaller {
         mv "$backup" "$current"
         "$opener" "$current" || true
       fi
+      rm -f "$installing"
       exit "$status"
     }
+    prune_backups() {
+      local directory previous bundle_id previous_id
+      bundle_id=$(/usr/bin/plutil -extract CFBundleIdentifier raw -expect string -o - "$current/Contents/Info.plist") || return 0
+      for directory in "${staging%/*}"/.ZcreenUpdate-*; do
+        [[ "$directory" != "$staging" && -d "$directory" && ! -L "$directory" ]] || continue
+        [[ "${directory##*/}" =~ ^[.]ZcreenUpdate-[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]] || continue
+        [[ ! -e "$directory/Installing" && ! -e "$directory/Replacement.app" ]] || continue
+        previous="$directory/Previous.app"
+        [[ -d "$previous" && ! -L "$previous" ]] || continue
+        previous_id=$(/usr/bin/plutil -extract CFBundleIdentifier raw -expect string -o - "$previous/Contents/Info.plist") || continue
+        [[ "$previous_id" == "$bundle_id" ]] || continue
+        if rm -rf "$previous"; then
+          rmdir "$directory" 2>/dev/null || true
+        fi
+      done
+    }
     trap rollback EXIT
+    : > "$installing"
     : > "$ready"
     attempts=0
     while kill -0 "$pid" 2>/dev/null; do
@@ -98,14 +137,18 @@ struct UpdateInstaller {
     moved_original=1
     mv "$replacement" "$current"
     "$opener" "$current"
-    moved_original=0
+    trap - EXIT
+    prune_backups
+    rm -f "$installing"
     rm -rf "$downloads"
     """
 
     enum InstallerError: LocalizedError {
-        case invalidIdentity, invalidSignature, unsignedCurrentApp, helperFailed
+        case extractionFailed, noAppFound, invalidIdentity, invalidSignature, unsignedCurrentApp, helperFailed
         var errorDescription: String? {
             switch self {
+            case .extractionFailed: return "Failed to extract update archive."
+            case .noAppFound: return "No Zcreen.app found in downloaded archive."
             case .invalidIdentity: return "The update does not match this application."
             case .invalidSignature: return "The update signature could not be verified. Download a signed release instead."
             case .unsignedCurrentApp: return "Automatic updates require a Developer ID signed app. Download the release manually."

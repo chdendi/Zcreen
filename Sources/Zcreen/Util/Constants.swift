@@ -3,10 +3,8 @@ import CoreGraphics
 
 enum Constants {
     enum SnapBar {
-        /// 高频轮询间隔 (~60 Hz, 用于拖拽中)
+        /// 拖拽期间的高频轮询间隔 (~60 Hz，空闲时不启动定时器)
         static let highFrequencyInterval: TimeInterval = 0.016
-        /// 低频轮询间隔 (~30 Hz, 用于 idle 检测，确保 mouseDown 边沿低延迟)
-        static let lowFrequencyInterval: TimeInterval = 0.033
         /// 触发拖拽的最小移动距离 (pt)
         static let dragThreshold: CGFloat = 12
         /// Title bar 检测高度 (pt)

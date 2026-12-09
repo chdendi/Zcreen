@@ -2,22 +2,21 @@ import Cocoa
 import ApplicationServices
 
 final class SnapBarController: ObservableObject {
+    struct DragTarget {
+        let window: AXUIElement
+        let inTitleBar: Bool
+    }
+
     @Published var isEnabled = true {
         didSet {
             guard oldValue != isEnabled else { return }
             if isEnabled {
-                if pollingAllowed { startPolling(highFrequency: false) }
+                if monitoringAllowed { startMonitoring() }
             } else {
-                pollTimer?.invalidate()
-                pollTimer = nil
-                isHighFrequency = false
+                stopMonitoring()
+                stopDragPolling()
                 hidePanel()
-                dragState = .idle
-                targetWindow = nil
-                initialMousePos = nil
-                clickedTitleBar = false
-                wasMouseDown = false
-                tickCount = 0
+                resetDragState()
             }
         }
     }
@@ -26,94 +25,173 @@ final class SnapBarController: ObservableObject {
     var onSnap: (() -> Void)?
 
     private let windowManager: WindowManager
-    private let pollingAllowed: Bool
+    private let monitoringAllowed: Bool
+    private let isAccessibilityTrusted: () -> Bool
+    private let isLeftMouseDown: () -> Bool
+    private let mouseLocation: () -> NSPoint
+    private let screenProvider: (NSPoint) -> NSScreen?
+    private let dragTargetResolver: ((NSPoint) -> DragTarget?)?
+    private let addGlobalMonitor: (NSEvent.EventTypeMask, @escaping (NSEvent) -> Void) -> Any?
+    private let removeGlobalMonitor: (Any) -> Void
+
+    private var eventMonitor: Any?
     private var panel: SnapBarPanel?
     private var isShowing = false
     private var targetWindow: AXUIElement?
     private var targetScreen: NSScreen?
 
     private var pollTimer: Timer?
-    private var isHighFrequency = false
 
     private enum DragState { case idle, tracking, snapping }
     private var dragState: DragState = .idle
     private var tickCount = 0
+    private var untrustedClickCount = 0
     private var initialMousePos: NSPoint?
     private var clickedTitleBar = false
-    private var wasMouseDown = false
 
-    init(windowManager: WindowManager, shouldStartPolling: Bool = true) {
+    var isPollingActiveForTesting: Bool { pollTimer != nil }
+    var hasGlobalMonitorForTesting: Bool { eventMonitor != nil }
+    var isSnappingForTesting: Bool { dragState == .snapping }
+
+    init(
+        windowManager: WindowManager,
+        shouldStartPolling: Bool = true,
+        isAccessibilityTrusted: @escaping () -> Bool = { AccessibilityHelper.isTrusted },
+        isLeftMouseDown: @escaping () -> Bool = { (NSEvent.pressedMouseButtons & 1) != 0 },
+        mouseLocation: @escaping () -> NSPoint = { NSEvent.mouseLocation },
+        screenProvider: @escaping (NSPoint) -> NSScreen? = { point in
+            NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main
+        },
+        dragTargetResolver: ((NSPoint) -> DragTarget?)? = nil,
+        addGlobalMonitor: @escaping (NSEvent.EventTypeMask, @escaping (NSEvent) -> Void) -> Any? = {
+            NSEvent.addGlobalMonitorForEvents(matching: $0, handler: $1)
+        },
+        removeGlobalMonitor: @escaping (Any) -> Void = { NSEvent.removeMonitor($0) }
+    ) {
         self.windowManager = windowManager
-        self.pollingAllowed = shouldStartPolling
+        self.monitoringAllowed = shouldStartPolling
+        self.isAccessibilityTrusted = isAccessibilityTrusted
+        self.isLeftMouseDown = isLeftMouseDown
+        self.mouseLocation = mouseLocation
+        self.screenProvider = screenProvider
+        self.dragTargetResolver = dragTargetResolver
+        self.addGlobalMonitor = addGlobalMonitor
+        self.removeGlobalMonitor = removeGlobalMonitor
         if shouldStartPolling {
-            startPolling(highFrequency: false)
+            startMonitoring()
         }
     }
 
-    deinit { pollTimer?.invalidate() }
+    deinit {
+        stopMonitoring()
+        stopDragPolling()
+    }
 
-    // MARK: - Adaptive Polling (~30 Hz idle, ~60 Hz during drag)
+    // MARK: - Event-driven monitoring (0 Hz idle, ~60 Hz only while dragging)
 
-    private func startPolling(highFrequency: Bool) {
-        pollTimer?.invalidate()
-        isHighFrequency = highFrequency
-        let interval = highFrequency
-            ? Constants.SnapBar.highFrequencyInterval
-            : Constants.SnapBar.lowFrequencyInterval
-        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-            self?.tick()
+    private func startMonitoring() {
+        guard eventMonitor == nil else { return }
+        eventMonitor = addGlobalMonitor([.leftMouseDown, .leftMouseUp]) { [weak self] event in
+            self?.handleGlobalMouseEvent(event.type)
+        }
+    }
+
+    private func stopMonitoring() {
+        if let monitor = eventMonitor {
+            removeGlobalMonitor(monitor)
+            eventMonitor = nil
+        }
+    }
+
+    private func handleGlobalMouseEvent(_ type: NSEvent.EventType) {
+        guard isEnabled else { return }
+        switch type {
+        case .leftMouseDown:
+            handleMouseDown(mouseLocation())
+        case .leftMouseUp:
+            if dragState != .idle {
+                onMouseUp(mouseLocation())
+            }
+        default:
+            break
+        }
+    }
+
+    private func startDragPolling() {
+        guard pollTimer == nil else { return }
+        let timer = Timer(timeInterval: Constants.SnapBar.highFrequencyInterval, repeats: true) { [weak self] _ in
+            self?.pollDragTick()
         }
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
     }
 
-    private func switchToHighFrequency() {
-        guard !isHighFrequency else { return }
-        startPolling(highFrequency: true)
+    private func stopDragPolling() {
+        pollTimer?.invalidate()
+        pollTimer = nil
     }
 
-    private func switchToLowFrequency() {
-        guard isHighFrequency else { return }
-        startPolling(highFrequency: false)
+    private func resetDragState() {
+        dragState = .idle
+        targetWindow = nil
+        initialMousePos = nil
+        clickedTitleBar = false
+        tickCount = 0
     }
 
-    private func tick() {
-        guard isEnabled else { return }
-        guard AccessibilityHelper.isTrusted else {
-            tickCount += 1
-            if tickCount % 20 == 0 {
-                Log.general.warning("Snap Bar: accessibility NOT trusted, tick \(self.tickCount)")
-            }
+    private func pollDragTick() {
+        guard isEnabled, dragState != .idle else {
+            stopDragPolling()
             return
         }
-
-        let mouseDown = (NSEvent.pressedMouseButtons & 1) != 0
-        let mouse = NSEvent.mouseLocation
-
-        if mouseDown && !wasMouseDown {
-            onMouseDown(mouse)
-        } else if mouseDown && wasMouseDown {
+        let mouse = mouseLocation()
+        if isLeftMouseDown() {
             onDragTick(mouse)
-        } else if !mouseDown && wasMouseDown {
+        } else {
             onMouseUp(mouse)
         }
+    }
 
-        wasMouseDown = mouseDown
+    // MARK: - Testing hooks
+
+    func handleMouseDownForTesting(_ mouse: NSPoint) {
+        handleMouseDown(mouse)
+    }
+
+    func handleMouseUpForTesting(_ mouse: NSPoint) {
+        if dragState != .idle {
+            onMouseUp(mouse)
+        }
+    }
+
+    func pollDragTickForTesting() {
+        pollDragTick()
     }
 
     // MARK: - Mouse Down: resolve the window under the mouse
 
-    private func onMouseDown(_ mouse: NSPoint) {
+    private func handleMouseDown(_ mouse: NSPoint) {
+        guard isEnabled else { return }
+        guard isAccessibilityTrusted() else {
+            untrustedClickCount += 1
+            if untrustedClickCount == 1 || untrustedClickCount % 20 == 0 {
+                Log.general.warning("Snap Bar: accessibility NOT trusted, click \(self.untrustedClickCount)")
+            }
+            return
+        }
+
         // 无论是否立刻解析到目标都进入 tracking：点击背景窗口时 app 激活与 AX
-        // 焦点更新是异步的，mouseDown 边沿这一个 tick 上经常解析失败或解析到
-        // 旧窗口；tracking 期间会周期性重试，直到命中标题栏或超时。
-        switchToHighFrequency()
+        // 焦点更新是异步的，mouseDown 边沿这一瞬间经常解析失败或解析到旧窗口；
+        // tracking 期间会周期性重试，直到命中标题栏或超时，超时后自动停掉定时器。
         dragState = .tracking
         tickCount = 0
         initialMousePos = mouse
         targetWindow = nil
         clickedTitleBar = false
-        applyResolvedTarget(resolveDragTarget(at: mouse))
+        applyResolvedTarget(resolveTarget(at: mouse))
+        if monitoringAllowed {
+            startDragPolling()
+        }
     }
 
     // MARK: - Drag tick: detect significant mouse movement from title bar
@@ -121,6 +199,7 @@ final class SnapBarController: ObservableObject {
     private func onDragTick(_ mouse: NSPoint) {
         switch dragState {
         case .idle:
+            stopDragPolling()
             return
 
         case .tracking:
@@ -130,12 +209,12 @@ final class SnapBarController: ObservableObject {
                 // 目标未命中标题栏：周期性重试解析，等待 app 激活 / AX 状态落定。
                 // 一旦命中就锁定目标，不再重新解析。
                 if tickCount % Constants.SnapBar.targetResolveRetryTicks == 0 {
-                    applyResolvedTarget(resolveDragTarget(at: mouse))
+                    applyResolvedTarget(resolveTarget(at: mouse))
                 }
                 if !clickedTitleBar {
                     if tickCount >= Constants.SnapBar.trackingTimeoutTicks {
-                        dragState = .idle
-                        switchToLowFrequency()
+                        resetDragState()
+                        stopDragPolling()
                     }
                     return
                 }
@@ -144,8 +223,13 @@ final class SnapBarController: ObservableObject {
             guard let initial = initialMousePos else { return }
             let moved = hypot(mouse.x - initial.x, mouse.y - initial.y)
             if moved > Constants.SnapBar.dragThreshold {
+                guard let screen = screenProvider(mouse) else {
+                    Log.general.warning("Snap Bar: no screen found at (\(mouse.x), \(mouse.y)), aborting drag")
+                    resetDragState()
+                    stopDragPolling()
+                    return
+                }
                 dragState = .snapping
-                let screen = screenAt(mouse) ?? NSScreen.main!
                 showPanel(on: screen)
                 updateHighlight(at: mouse)
             }
@@ -158,15 +242,16 @@ final class SnapBarController: ObservableObject {
                next != cur {
                 showPanel(on: next)
             }
-
         }
     }
 
     // MARK: - Drag target resolution
 
-    private struct DragTarget {
-        let window: AXUIElement
-        let inTitleBar: Bool
+    private func resolveTarget(at mouse: NSPoint) -> DragTarget? {
+        if let dragTargetResolver {
+            return dragTargetResolver(mouse)
+        }
+        return resolveDragTarget(at: mouse)
     }
 
     private func applyResolvedTarget(_ target: DragTarget?) {
@@ -186,6 +271,7 @@ final class SnapBarController: ObservableObject {
             Log.general.debug("Snap Bar: no window resolved at (\(mouseAX.x), \(mouseAX.y))")
             return nil
         }
+        AXUIElementSetMessagingTimeout(win, Constants.SnapBar.axMessagingTimeout)
         guard isSnappable(win), let wFrame = windowFrame(win) else { return nil }
 
         let pad = Constants.SnapBar.titleBarPadding
@@ -200,7 +286,7 @@ final class SnapBarController: ObservableObject {
     /// 个别元素不带该属性时沿 parent 链向上找 AXWindow）。
     private func windowAt(_ pointAX: CGPoint) -> AXUIElement? {
         let systemWide = AXUIElementCreateSystemWide()
-        // 目标 app 无响应时 AX 调用默认可阻塞数秒，而这里跑在主线程轮询里，
+        // 目标 app 无响应时 AX 调用默认可阻塞数秒，而这里跑在主线程里，
         // 必须限定超时避免拖死 UI。
         AXUIElementSetMessagingTimeout(systemWide, Constants.SnapBar.axMessagingTimeout)
         var elementRef: AXUIElement?
@@ -225,6 +311,7 @@ final class SnapBarController: ObservableObject {
                   let parent = parentRef, CFGetTypeID(parent) == AXUIElementGetTypeID()
             else { return nil }
             current = (parent as! AXUIElement)
+            AXUIElementSetMessagingTimeout(current, Constants.SnapBar.axMessagingTimeout)
         }
         return nil
     }
@@ -237,6 +324,7 @@ final class SnapBarController: ObservableObject {
         else { return nil }
 
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, Constants.SnapBar.axMessagingTimeout)
         return focusedWindow(of: appEl) ?? firstWindow(of: appEl)
     }
 
@@ -261,17 +349,15 @@ final class SnapBarController: ObservableObject {
     // MARK: - Mouse Up: apply preset if highlighted
 
     private func onMouseUp(_ mouse: NSPoint) {
+        let wasSnapping = dragState == .snapping
         defer {
-            dragState = .idle
-            tickCount = 0
-            initialMousePos = nil
-            clickedTitleBar = false
-            switchToLowFrequency()
+            resetDragState()
+            stopDragPolling()
         }
 
-        guard dragState == .snapping, isShowing, let panel else { return }
+        guard wasSnapping, isShowing, let panel else { return }
 
-        // 优先用拖拽中最后一次高亮的 preset：mouseUp 是轮询检测的，
+        // 优先用拖拽中最后一次高亮的 preset：mouseUp 可能是轮询兜底检测的，
         // 此刻读到的鼠标位置可能比真实释放时刻晚 0~16ms，
         // 用 highlightedPreset 才能保证"所见即所得"。
         // 兜底：如果上一帧还没命中过任何 zone，再用当前位置兜底命中一次。
@@ -325,9 +411,10 @@ final class SnapBarController: ObservableObject {
 
     private func focusedWindow(of app: AXUIElement) -> AXUIElement? {
         var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &ref) == .success
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &ref) == .success,
+              let value = ref, CFGetTypeID(value) == AXUIElementGetTypeID()
         else { return nil }
-        return (ref as! AXUIElement)
+        return (value as! AXUIElement)
     }
 
     private func firstWindow(of app: AXUIElement) -> AXUIElement? {
@@ -342,12 +429,15 @@ final class SnapBarController: ObservableObject {
         var posRef: CFTypeRef?
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posRef) == .success,
-              AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &sizeRef) == .success
+              AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posValue = posRef, CFGetTypeID(posValue) == AXValueGetTypeID(),
+              let sizeValue = sizeRef, CFGetTypeID(sizeValue) == AXValueGetTypeID()
         else { return nil }
         var pos = CGPoint.zero
         var size = CGSize.zero
-        AXValueGetValue(posRef as! AXValue, .cgPoint, &pos)
-        AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
+        guard AXValueGetValue(posValue as! AXValue, .cgPoint, &pos),
+              AXValueGetValue(sizeValue as! AXValue, .cgSize, &size)
+        else { return nil }
         return CGRect(origin: pos, size: size)
     }
 

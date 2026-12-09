@@ -52,4 +52,31 @@ final class FeedbackTests: XCTestCase {
             outputDirectory: URL(fileURLWithPath: "/unused"), version: "test", systemVersion: "test")
         XCTAssertThrowsError(try builder.build(description: "  \n", includeLogs: true))
     }
+
+    func testNewReportPrunesOnlyExpiredPackageDirectories() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let output = root.appendingPathComponent("output")
+        let builder = FeedbackReportBuilder(logsDirectory: root.appendingPathComponent("logs"),
+                                           outputDirectory: output, version: "test", systemVersion: "test")
+        let now = Date()
+        let old = try builder.build(description: "Old", includeLogs: false, now: now)
+        let recent = try builder.build(description: "Recent", includeLogs: false, now: now)
+        let oldDate = now.addingTimeInterval(-8 * 86_400)
+        try files.setAttributes([.modificationDate: oldDate], ofItemAtPath: old.directory.path)
+        let unrelated = output.appendingPathComponent("Zcreen-feedback-not-a-package")
+        try files.createDirectory(at: unrelated, withIntermediateDirectories: true)
+        try files.setAttributes([.modificationDate: oldDate], ofItemAtPath: unrelated.path)
+        let link = output.appendingPathComponent("Zcreen-feedback-\(UUID().uuidString)")
+        try files.createSymbolicLink(at: link, withDestinationURL: unrelated)
+
+        let current = try builder.build(description: "Current", includeLogs: false, now: now)
+
+        XCTAssertFalse(files.fileExists(atPath: old.directory.path))
+        XCTAssertTrue(files.fileExists(atPath: recent.archive.path))
+        XCTAssertTrue(files.fileExists(atPath: current.archive.path))
+        XCTAssertTrue(files.fileExists(atPath: unrelated.path))
+        XCTAssertTrue(files.fileExists(atPath: link.path))
+    }
 }

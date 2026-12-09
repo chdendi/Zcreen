@@ -37,6 +37,7 @@ struct UpdateBanner: View {
                                 .clipShape(Capsule())
                         }
                         .buttonStyle(.plain)
+                        .disabled(updater.isChecking)
                     }
 
                     Button { updater.openReleasePage() } label: {

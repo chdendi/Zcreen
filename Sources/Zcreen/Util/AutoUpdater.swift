@@ -12,17 +12,37 @@ final class AutoUpdater: ObservableObject {
     private(set) var downloadURL: URL?
 
     private let currentVersion: String
-    private static let repoAPI = "https://api.github.com/repos/chdendi/Zcreen/releases/latest"
+    private let automaticChecksEnabled: Bool
+    private let defaults: UserDefaults
+    private let session: URLSession
+    private let now: () -> Date
+    private var lastAttemptAt: Date?
+    private var checkTimer: Timer?
+    private var wakeObserver: NSObjectProtocol?
 
-    init(autoCheckOnLaunch: Bool = true) {
+    private static let repoAPI = URL(string: "https://api.github.com/repos/chdendi/Zcreen/releases/latest")!
+    private static let lastCheckKey = "lastUpdateCheck"
+    private static let checkInterval: TimeInterval = 24 * 3600
+    private static let launchDelay: TimeInterval = 10
+
+    init(autoCheckOnLaunch: Bool = true, defaults: UserDefaults = .standard,
+         session: URLSession = .shared, now: @escaping () -> Date = Date.init) {
         currentVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
-
-        // Auto-check on launch (delayed)
+        automaticChecksEnabled = autoCheckOnLaunch
+        self.defaults = defaults
+        self.session = session
+        self.now = now
         if autoCheckOnLaunch {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
-                self?.checkIfNeeded()
-            }
+            scheduleAutomaticCheck(after: Self.launchDelay)
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+            ) { [weak self] _ in self?.checkIfNeeded() }
         }
+    }
+
+    deinit {
+        checkTimer?.invalidate()
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
     }
 
     // MARK: - Public
@@ -43,7 +63,7 @@ final class AutoUpdater: ObservableObject {
             openReleasePage()
             return
         }
-        guard let downloadURL, !isDownloading else { return }
+        guard let downloadURL, !isDownloading, !isChecking else { return }
         isDownloading = true
         errorMessage = nil
 
@@ -56,7 +76,7 @@ final class AutoUpdater: ObservableObject {
             return
         }
 
-        URLSession.shared.downloadTask(with: downloadURL) { [weak self] fileURL, response, error in
+        session.downloadTask(with: downloadURL) { [weak self] fileURL, response, error in
             guard let self else { try? FileManager.default.removeItem(at: tempDir); return }
             guard let fileURL, error == nil, let response = response as? HTTPURLResponse,
                   (200..<300).contains(response.statusCode) else {
@@ -70,26 +90,52 @@ final class AutoUpdater: ObservableObject {
 
     // MARK: - Private: check
 
+    private var nextCheckDate: Date {
+        let lastSuccess = Date(timeIntervalSince1970: defaults.double(forKey: Self.lastCheckKey))
+        let lastCheck = max(lastSuccess, lastAttemptAt ?? .distantPast)
+        let currentDate = now()
+        // A clock adjustment should not postpone checks until a future saved timestamp.
+        return lastCheck > currentDate ? currentDate : lastCheck.addingTimeInterval(Self.checkInterval)
+    }
+
+    private func scheduleAutomaticCheck(after minimumDelay: TimeInterval = 0) {
+        guard automaticChecksEnabled else { return }
+        checkTimer?.invalidate()
+        let timer = Timer(fire: max(nextCheckDate, now().addingTimeInterval(minimumDelay)),
+                          interval: 0, repeats: false) { [weak self] _ in
+            self?.checkIfNeeded()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        checkTimer = timer
+    }
+
     private func checkIfNeeded() {
-        let lastCheck = UserDefaults.standard.double(forKey: "lastUpdateCheck")
-        if Date().timeIntervalSince1970 - lastCheck > 24 * 3600 {
+        // Completion of an in-flight check or failed installation schedules the next check.
+        guard !isChecking, !isDownloading else { return }
+        let due = nextCheckDate
+        if now() >= due {
             performCheck()
+        } else {
+            scheduleAutomaticCheck()
         }
     }
 
     private func performCheck() {
-        guard !isChecking else { return }
+        guard !isChecking, !isDownloading else { return }
+        checkTimer?.invalidate()
+        checkTimer = nil
+        lastAttemptAt = now()
         isChecking = true
         errorMessage = nil
 
-        guard let url = URL(string: Self.repoAPI) else { return }
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: Self.repoAPI)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.cachePolicy = .reloadIgnoringLocalCacheData
 
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+        session.dataTask(with: request) { [weak self] data, response, error in
             DispatchQueue.main.async {
                 guard let self else { return }
+                defer { self.scheduleAutomaticCheck() }
                 self.isChecking = false
                 guard let data, error == nil, let response = response as? HTTPURLResponse,
                       response.statusCode == 200,
@@ -97,7 +143,7 @@ final class AutoUpdater: ObservableObject {
                     self.errorMessage = "Could not check for updates. Please retry."
                     return
                 }
-                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "lastUpdateCheck")
+                self.defaults.set(self.now().timeIntervalSince1970, forKey: Self.lastCheckKey)
 
                 let remote = release.tagName.hasPrefix("v")
                     ? String(release.tagName.dropFirst())
@@ -126,28 +172,8 @@ final class AutoUpdater: ObservableObject {
 
     private func installFromZip(_ zipFileURL: URL, tempDir: URL) {
         do {
-            let zipPath = tempDir.appendingPathComponent("Zcreen.zip")
-            try FileManager.default.moveItem(at: zipFileURL, to: zipPath)
-
-            // Unzip
-            let unzip = Process()
-            unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-            unzip.arguments = ["-o", zipPath.path, "-d", tempDir.path]
-            unzip.standardOutput = FileHandle.nullDevice
-            unzip.standardError = FileHandle.nullDevice
-            try unzip.run()
-            unzip.waitUntilExit()
-
-            guard unzip.terminationStatus == 0 else {
-                throw UpdateError.unzipFailed
-            }
-
-            // Find .app in extracted contents
-            let contents = try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
-            guard let newApp = contents.first(where: { $0.lastPathComponent == "Zcreen.app" }) else {
-                throw UpdateError.noAppFound
-            }
-
+            let extractionDirectory = tempDir.appendingPathComponent("Extracted", isDirectory: true)
+            let newApp = try UpdateInstaller.extractApp(from: zipFileURL, into: extractionDirectory)
             let currentApp = Bundle.main.bundleURL
             let pid = ProcessInfo.processInfo.processIdentifier
 
@@ -189,8 +215,10 @@ final class AutoUpdater: ObservableObject {
     private func failUpdate(_ message: String) {
         Log.general.error("Auto-update failed: \(message)")
         DispatchQueue.main.async { [weak self] in
-            self?.isDownloading = false
-            self?.errorMessage = message
+            guard let self else { return }
+            self.isDownloading = false
+            self.errorMessage = message
+            self.scheduleAutomaticCheck(after: Self.launchDelay)
         }
     }
 
@@ -206,17 +234,6 @@ final class AutoUpdater: ObservableObject {
             if rv < lv { return false }
         }
         return false
-    }
-
-    private enum UpdateError: LocalizedError {
-        case unzipFailed, noAppFound
-
-        var errorDescription: String? {
-            switch self {
-            case .unzipFailed: return "Failed to unzip update"
-            case .noAppFound: return "No .app found in downloaded archive"
-            }
-        }
     }
 }
 

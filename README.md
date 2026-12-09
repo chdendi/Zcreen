@@ -45,7 +45,7 @@
 
 ### 3. Caffeinate — 防息屏
 
-菜单栏一键防止显示器休眠，可选 1h / 2h / 4h，带倒计时。
+在菜单栏选择 1h / 2h / 4h，倒计时结束后恢复正常息屏。选择 **∞** 会保持唤醒，直到点击 **Stop** 或退出 Zcreen。
 
 ### 4. 低磁盘空间警示
 
@@ -57,7 +57,7 @@ Home 所在本地磁盘的可用空间严格低于 **10%** 时，菜单面板显
 
 日志可能包含应用名和窗口标题；只有确认生成草稿才会打包。没有可用的邮件账户时，可点击 `Open Package` 取出反馈 ZIP 后手动发送。`Logs` 仍可直接打开原始日志目录。
 
-自动更新会核验新包与当前应用的 Bundle ID 和 Developer ID 签名团队，暂存完成后才替换应用；替换或打开失败会回滚。成功更新后，旧应用保留在应用所在目录的隐藏 `.ZcreenUpdate-*/Previous.app` 中。临时签名的源码构建需手动下载更新。
+Zcreen 每 24 小时自动检查更新，也可以在菜单栏点击 **Check for Updates**。安装前会核验新包与当前应用的 Bundle ID 和 Developer ID 签名团队。替换或打开失败时会回滚。更新成功后，在应用旁的隐藏目录 `.ZcreenUpdate-*/Previous.app` 中保留上一版。临时签名的源码构建需手动下载更新。
 
 ## 安装
 
@@ -96,7 +96,7 @@ make install
 
 打开日志：点击菜单栏里的 Zcreen → 点击底部 **Logs**。日志文件位于 `~/Library/Logs/Zcreen/`，文件名形如 `zcreen-YYYYMMDD.log`。
 
-隐藏调试入口：打开菜单后，连续点击左上角 Zcreen 图标 5 次可以打开配置目录 `~/.config/zcreen`。如果问题和规则或快照有关，也可以把相关配置或 snapshot 一起附在 issue 里。
+如果问题与规则或快照有关，可以从菜单栏的 **Config File** 或 **Snapshots** 打开相关文件，并附在 issue 里。配置和快照存放在 `~/.config/zcreen/`。
 
 ## License
 

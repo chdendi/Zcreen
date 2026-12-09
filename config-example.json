@@ -1,6 +1,5 @@
 {
   "version": 1,
-  "debounceMs": 500,
 
   "screens": [
     { "alias": "dell-portrait", "nameContains": "U2723QE" },

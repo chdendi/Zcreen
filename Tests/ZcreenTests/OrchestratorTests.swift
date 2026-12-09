@@ -43,7 +43,7 @@ final class OrchestratorTests: XCTestCase {
     func testDisplayBeginCancelsAppLaunchPollingAndMovement() {
         let detector = makeScreenDetector(screen: makeScreen(), profileKey: "main", profileLabel: "Main")
         let config = ConfigManager(loadFromDisk: false, configDirectory: tempDirectory())
-        config.setStateForTesting(configuration: Configuration(version: 1, debounceMs: nil,
+        config.setStateForTesting(configuration: Configuration(version: 1,
             screens: [ScreenAlias(alias: "main", nameContains: "Built-in")],
             rules: [Rule(app: AppMatcher(bundleId: "com.test.app", nameContains: nil),
                          targetScreen: "main", profileOverrides: nil)], profiles: nil, windowFilter: nil))
@@ -235,7 +235,7 @@ final class OrchestratorTests: XCTestCase {
     func testStuckReconfigurationFlagIsClearedAndDeferredLaunchReplayed() {
         let detector = makeScreenDetector(screen: makeScreen(), profileKey: "main", profileLabel: "Main")
         let config = ConfigManager(loadFromDisk: false, configDirectory: tempDirectory())
-        config.setStateForTesting(configuration: Configuration(version: 1, debounceMs: nil,
+        config.setStateForTesting(configuration: Configuration(version: 1,
             screens: [ScreenAlias(alias: "main", nameContains: "Built-in")],
             rules: [Rule(app: AppMatcher(bundleId: "com.test.app", nameContains: nil),
                          targetScreen: "main", profileOverrides: nil)], profiles: nil, windowFilter: nil))
@@ -471,7 +471,6 @@ final class OrchestratorTests: XCTestCase {
         let configManager = ConfigManager(loadFromDisk: false, configDirectory: tempDirectory())
         let config = Configuration(
             version: 1,
-            debounceMs: 500,
             screens: [ScreenAlias(alias: "portrait", nameContains: "U2723QE")],
             rules: [Rule(app: AppMatcher(bundleId: "com.mitchellh.ghostty", nameContains: nil), targetScreen: "portrait", profileOverrides: nil)],
             profiles: nil,
@@ -538,7 +537,6 @@ final class OrchestratorTests: XCTestCase {
         let windowManager = TestWindowManager()
         let config = Configuration(
             version: 1,
-            debounceMs: 500,
             screens: [ScreenAlias(alias: "main", nameContains: "Built-in")],
             rules: [Rule(app: AppMatcher(bundleId: "com.test.app", nameContains: nil), targetScreen: "main", profileOverrides: nil)],
             profiles: nil,
@@ -837,7 +835,6 @@ final class OrchestratorTests: XCTestCase {
         let windowManager = TestWindowManager()
         let config = Configuration(
             version: 1,
-            debounceMs: 500,
             screens: [ScreenAlias(alias: "main", nameContains: "Built-in")],
             rules: [Rule(app: AppMatcher(bundleId: nil, nameContains: "Slack"), targetScreen: "main", profileOverrides: nil)],
             profiles: nil,
@@ -885,7 +882,6 @@ final class OrchestratorTests: XCTestCase {
         let windowManager = TestWindowManager()
         let config = Configuration(
             version: 1,
-            debounceMs: 500,
             screens: [ScreenAlias(alias: "external", nameContains: "Dell")],
             rules: [Rule(app: AppMatcher(bundleId: nil, nameContains: "Slack"), targetScreen: "external", profileOverrides: nil)],
             profiles: nil,

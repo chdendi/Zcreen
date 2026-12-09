@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 @testable import Zcreen
 
 final class ConfigManagerTests: XCTestCase {
@@ -76,10 +77,85 @@ final class ConfigManagerTests: XCTestCase {
         XCTAssertEqual(manager.configIssue?.suggestion, "Add the alias to screens or change targetScreen to an existing alias.")
     }
 
-    private func writeConfig(_ json: String, to directory: URL) throws {
+    func testWatcherCoalescesWritesAndStillWatchesAfterAtomicSave() throws {
+        let directory = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try writeConfig(configJSON(alias: "initial"), to: directory)
+        let manager = ConfigManager(configDirectory: directory)
+        let reloaded = expectation(description: "Reload the final config")
+        let duplicate = expectation(description: "Skip redundant reloads")
+        duplicate.isInverted = true
+
+        var aliases: [String?] = []
+        let initialSave = manager.$configuration.dropFirst().sink { configuration in
+            aliases.append(configuration.screens?.first?.alias)
+            if aliases.count == 1 {
+                reloaded.fulfill()
+            } else {
+                duplicate.fulfill()
+            }
+        }
+        scheduleFileChange(after: 0.05) {
+            try self.writeConfig(self.configJSON(alias: "intermediate"), to: directory)
+        }
+        scheduleFileChange(after: 0.1) {
+            try self.writeConfig(self.configJSON(alias: "final"), to: directory, options: .atomic)
+        }
+        wait(for: [reloaded, duplicate], timeout: 0.8)
+        XCTAssertEqual(aliases, ["final"])
+        initialSave.cancel()
+
+        let laterWrite = expectation(description: "Reload a write to the replacement file")
+        let subscription = manager.$configuration.dropFirst().sink { configuration in
+            XCTAssertEqual(configuration.screens?.first?.alias, "later")
+            laterWrite.fulfill()
+        }
+        try writeConfig(configJSON(alias: "later"), to: directory)
+        wait(for: [laterWrite], timeout: 2)
+        withExtendedLifetime(subscription) {}
+    }
+
+    func testWatcherPicksUpConfigRecreatedAfterDeletion() throws {
+        let directory = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try writeConfig(configJSON(alias: "initial"), to: directory)
+        let manager = ConfigManager(configDirectory: directory)
+        let reloaded = expectation(description: "Reload a config recreated after the debounce interval")
+        let subscription = manager.$configuration.dropFirst().sink { configuration in
+            XCTAssertEqual(configuration.screens?.first?.alias, "recreated")
+            reloaded.fulfill()
+        }
+        scheduleFileChange(after: 0.05) {
+            try FileManager.default.removeItem(at: directory.appendingPathComponent("config.json"))
+        }
+        scheduleFileChange(after: Constants.Timing.configReloadDelay + 0.15) {
+            XCTAssertEqual(manager.configuration.screens?.first?.alias, "initial")
+            try self.writeConfig(self.configJSON(alias: "recreated"), to: directory)
+        }
+        wait(for: [reloaded], timeout: 2)
+        withExtendedLifetime(subscription) {}
+    }
+
+    private func configJSON(alias: String) -> String {
+        """
+        {"version":1,"screens":[{"alias":"\(alias)","nameContains":"Display"}]}
+        """
+    }
+
+    private func scheduleFileChange(after delay: TimeInterval, _ change: @escaping () throws -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            do {
+                try change()
+            } catch {
+                XCTFail("Could not change config fixture: \(error)")
+            }
+        }
+    }
+
+    private func writeConfig(_ json: String, to directory: URL, options: Data.WritingOptions = []) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let data = try XCTUnwrap(json.data(using: .utf8))
-        try data.write(to: directory.appendingPathComponent("config.json"))
+        try data.write(to: directory.appendingPathComponent("config.json"), options: options)
     }
 
     private func tempDirectory() -> URL {

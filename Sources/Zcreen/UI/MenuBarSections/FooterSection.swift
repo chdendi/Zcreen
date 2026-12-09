@@ -35,6 +35,7 @@ struct FooterSection: View {
                     footerButton("Check for Updates") {
                         updater.checkForUpdates()
                     }
+                    .disabled(updater.isDownloading)
                 }
 
                 footerDot

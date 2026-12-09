@@ -45,7 +45,7 @@ Drag a window and a floating layout bar appears at the top. Release to snap:
 
 ### 3. Caffeinate — Keep Awake
 
-One-click prevent display sleep from the menu bar. Duration: 1h / 2h / 4h with countdown.
+Choose 1h / 2h / 4h from the menu bar to keep the display awake for that duration. Choose **∞** to keep it awake until you click **Stop** or quit Zcreen.
 
 ### 4. Low Disk Space Warning
 
@@ -57,7 +57,7 @@ Open the menu bar panel and click `Feedback`, or click the Zcreen icon at the to
 
 Logs may contain app names and window titles. They are packaged only after confirmation. If no compatible mail account is available, use `Open Package` to send the ZIP manually. `Logs` still opens the original log directory.
 
-Automatic updates verify the Bundle ID and Developer ID signing team, stage the complete replacement, and roll back if replacement or opening fails. Successful updates retain the previous app at `.ZcreenUpdate-*/Previous.app` beside the installed app. Ad-hoc signed source builds require manual updates.
+Zcreen checks for updates every 24 hours. You can also click **Check for Updates** in the menu bar. It verifies the new app's Bundle ID and Developer ID signing team before installing and rolls back if replacement or opening fails. A successful update keeps one previous version at `.ZcreenUpdate-*/Previous.app` beside the installed app. Ad-hoc signed source builds require manual updates.
 
 ## Install
 
@@ -96,7 +96,7 @@ When filing an issue, please include:
 
 Open logs from the menu bar: Zcreen → **Logs**. Log files live in `~/Library/Logs/Zcreen/` and are named like `zcreen-YYYYMMDD.log`.
 
-Hidden debug entry: open the menu and click the Zcreen icon in the top-left 5 times to reveal the config directory at `~/.config/zcreen`. If the issue is related to rules or snapshots, include the relevant config or snapshot files too.
+If the issue involves rules or snapshots, use **Config File** or **Snapshots** in the menu bar to find the relevant files and attach them to the issue. Config and snapshot files live under `~/.config/zcreen/`.
 
 ## License
 

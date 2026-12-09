@@ -15,7 +15,12 @@ struct MenuBarView: View {
                 LowDiskSpaceWarning(availableBytes: space.availableBytes)
             }
 
-            if !accessibilityOK { PermissionBanner(accessibilityOK: $accessibilityOK) }
+            if !accessibilityOK {
+                PermissionBanner()
+                    .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
+                        accessibilityOK = AccessibilityHelper.isTrusted
+                    }
+            }
 
             if orchestrator.autoUpdater.updateAvailable {
                 UpdateBanner(updater: orchestrator.autoUpdater)
@@ -34,18 +39,26 @@ struct MenuBarView: View {
                 statusSection
             }
 
-            SettingsSection(menuState: orchestrator.menuState, launchAtLogin: $launchAtLogin)
+            SettingsSection(menuState: orchestrator.menuState, launchAtLogin: loginItemBinding)
             CaffeinateSection(manager: orchestrator.caffeinateManager, hoveredButton: $hoveredButton)
             FooterSection(updater: orchestrator.autoUpdater, hoveredButton: $hoveredButton)
         }
         .frame(width: 300)
         .onAppear {
             accessibilityOK = AccessibilityHelper.isTrusted
+            launchAtLogin = LoginItemManager.isEnabled
             diskSpace.refresh()
         }
-        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
-            accessibilityOK = AccessibilityHelper.isTrusted
-        }
+    }
+
+    private var loginItemBinding: Binding<Bool> {
+        Binding(get: { launchAtLogin }, set: { enabled in
+            launchAtLogin = enabled
+            if LoginItemManager.setEnabled(enabled) != enabled {
+                // Let the switch finish handling the click before restoring the system value.
+                DispatchQueue.main.async { launchAtLogin = LoginItemManager.isEnabled }
+            }
+        })
     }
 
     // MARK: - Status

@@ -15,7 +15,6 @@ final class WindowFilterTests: XCTestCase {
     func testConfigurationFilterExcludesAppsByMatcher() {
         let config = Configuration(
             version: 1,
-            debounceMs: 500,
             screens: nil,
             rules: nil,
             profiles: nil,

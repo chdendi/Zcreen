@@ -169,7 +169,14 @@ final class SnapshotService {
         }
 
         let rememberIdentities = { [snapshotStore] in
-            self.snappedDuringRestore[profileKey] = nil
+            // A capture of another app cannot confirm a snap whose window AX omitted.
+            if restoreGuard == nil {
+                self.snappedDuringRestore[profileKey] = nil
+            } else {
+                self.snappedDuringRestore[profileKey]?.removeAll { snapped in
+                    pairs.contains { $0.element.map { CFEqual(snapped, $0) } == true }
+                }
+            }
             snapshotStore.rememberIdentities(profileKey: profileKey,
                                              windows: pairs.map(\.window), elements: pairs.map(\.element))
         }
@@ -331,9 +338,10 @@ final class SnapshotService {
                     unresolved.append(item.saved)
                     continue
                 }
-                snapshotStore.onRestoreMove?(item.window, current.frame, target)
-                windowManager.moveWindow(item.window, toFrame: target)
-                let frame = windowManager.frame(of: item.window)
+                let frame = windowManager.moveAndReadBack(item.window, toFrame: target)
+                if let frame, !frame.isClose(to: current.frame, tolerance: Constants.Restore.inPlaceTolerance) {
+                    snapshotStore.onRestoreMove?(item.window, current.frame, frame)
+                }
                 guard frame?.isClose(to: target, tolerance: Constants.Restore.driftTolerance) == true else {
                     drifted.append(.init(window: item.window, saved: item.saved, frame: frame, target: target))
                     continue
@@ -384,13 +392,19 @@ final class SnapshotService {
             $0.window.bundleId
         }
         let capturedByApp = Dictionary(grouping: captured) { $0.window.bundleId }
+        // Protected historical slots in 'captured' are not observations. Adding them
+        // must not make a smaller AX inventory look complete and erase a sibling.
+        let observedCounts = layout.snapshot.windows.reduce(into: [String: Int]()) { counts, window in
+            counts[window.bundleId, default: 0] += 1
+        }
         return Set(oldByApp.keys).union(capturedByApp.keys).flatMap { bundleId -> [CapturedWindow] in
             let old = oldByApp[bundleId] ?? []
             guard let current = capturedByApp[bundleId] else { return old }
             let incomplete = layout.incompleteBundleIds.contains(bundleId)
             let minimized = layout.minimizedElements[bundleId] ?? []
-            guard !force, !old.isEmpty,
-                  current.count < old.count || incomplete || !minimized.isEmpty else { return current }
+            // A manual checkpoint confirms a smaller visible set only if AX successfully read it.
+            let smaller = current.count < old.count || observedCounts[bundleId, default: 0] < old.count
+            guard !old.isEmpty, incomplete || (!force && (smaller || !minimized.isEmpty)) else { return current }
             return mergingPartialCapture(current, into: old, incomplete: incomplete, minimized: minimized,
                                          previousCandidates: pendingAdmissions[profileKey] ?? [], candidates: &candidates)
         }

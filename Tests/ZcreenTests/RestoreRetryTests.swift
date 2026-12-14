@@ -249,7 +249,7 @@ final class RestoreRetryTests: XCTestCase {
         XCTAssertEqual(manager.moves, 2)
     }
 
-    func testSnapExemptsJustOneWindowFromVerificationAndRecordsInitialMovesOnly() {
+    func testSnapExemptsJustOneWindowFromVerificationAndFailedMovesDoNotCreateUndo() {
         let scheduler = RetryScheduler()
         let manager = RetryWindowManager()
         let first = window(bundle: "a", pid: 501)
@@ -265,7 +265,30 @@ final class RestoreRetryTests: XCTestCase {
         scheduler.runNext()
         XCTAssertEqual(manager.moved.filter { CFEqual($0.window, first.axWindow) }.count, 1)
         XCTAssertEqual(manager.moved.filter { CFEqual($0.window, other.axWindow) }.count, 2)
-        XCTAssertEqual(originalFrames, [evictedFrame, evictedFrame])
+        XCTAssertTrue(originalFrames.isEmpty, "The app rejected both writes")
+    }
+
+    func testConstrainedPlacementAndVerificationReportActualUndoFrames() {
+        let scheduler = RetryScheduler()
+        let manager = RetryWindowManager()
+        let first = window(bundle: "a", pid: 501)
+        manager.windows = [first]
+        let constrained = CGRect(x: 10, y: 30, width: 800, height: 400)
+        manager.frameOverride = constrained
+        let store = makeStore(scheduler: scheduler, running: ["a"])
+        var before = [CGRect]()
+        var after = [CGRect]()
+        store.onRestoreMove = { _, original, actual in before.append(original); after.append(actual) }
+        store.restoreSnapshot(snapshot([saved("a")]), windowManager: manager,
+                              windowFilter: WindowFilter(configuration: .empty))
+        XCTAssertEqual(before, [evictedFrame])
+        XCTAssertEqual(after, [constrained])
+
+        // Re-read the constrained position but let the second move succeed.
+        manager.resetOverrideOnMove = true
+        scheduler.runNext()
+        XCTAssertEqual(before, [evictedFrame, constrained])
+        XCTAssertEqual(after, [constrained, savedFrame])
     }
 
     func testSnapDuringRetryExcludesNewlyVisibleWindow() {
@@ -299,7 +322,9 @@ final class RestoreRetryTests: XCTestCase {
     func testRetryDriftedRechecksAXIdentityAndSkipsUserMoves() throws {
         let scheduler = RetryScheduler()
         let manager = RetryWindowManager()
-        let (_, service) = makeSnapshotService(scheduler: scheduler, manager: manager, entry: saved("a"))
+        let (store, service) = makeSnapshotService(scheduler: scheduler, manager: manager, entry: saved("a"))
+        var recorded = [CGRect]()
+        store.onRestoreMove = { _, _, actual in recorded.append(actual) }
         let first = window(bundle: "a", pid: 501)
         manager.windows = [first]
         manager.frameOverride = evictedFrame
@@ -317,7 +342,9 @@ final class RestoreRetryTests: XCTestCase {
         XCTAssertEqual(manager.moves, initialMoves)
         manager.windows = [first]
         manager.frameOverride = nil
+        XCTAssertTrue(recorded.isEmpty)
         let retry = service.retryDrifted(failure)
+        XCTAssertEqual(recorded, [savedFrame])
         XCTAssertEqual(retry.placedCount, 1)
         XCTAssertTrue(retry.isComplete)
         XCTAssertEqual(manager.moves, initialMoves + 1)
@@ -367,6 +394,7 @@ private final class RetryScheduler {
 private final class RetryWindowManager: WindowManager {
     var windows: [WindowInfo] = []
     var frameOverride: CGRect?
+    var resetOverrideOnMove = false
     var readbackUnavailable = false
     private(set) var moved: [(window: AXUIElement, frame: CGRect)] = []
     var moves: Int { moved.count }
@@ -374,10 +402,39 @@ private final class RetryWindowManager: WindowManager {
     override func getWindows(bundleIds: Set<String>) -> [WindowInfo] {
         windows.filter { bundleIds.contains($0.bundleId ?? "") }
     }
-    override func moveWindow(_ window: AXUIElement, toFrame frame: CGRect, constrainedTo bounds: CGRect? = nil) { moved.append((window, frame)) }
+    override func moveWindow(_ window: AXUIElement, toFrame frame: CGRect, constrainedTo bounds: CGRect? = nil) {
+        moved.append((window, frame))
+        if resetOverrideOnMove { frameOverride = nil }
+    }
     /// Without an override, a window reads back wherever it was last moved.
     override func frame(of window: AXUIElement) -> CGRect? {
         if readbackUnavailable { return nil }
         return frameOverride ?? moved.last { CFEqual($0.window, window) }?.frame
+    }
+}
+
+extension RestoreRetryTests {
+    func testLiveDisplayChangeCancelsBothRetryAndVerificationBeforeTheNotification() {
+        for waitingForWindow in [true, false] {
+            let scheduler = RetryScheduler()
+            let manager = RetryWindowManager()
+            manager.frameOverride = evictedFrame
+            let detector = ScreenDetector(shouldRegisterCallback: false)
+            detector.setStateForTesting(screens: [], profileKey: "main")
+            let store = makeStore(scheduler: scheduler, running: ["a"])
+            store.setScreenDetector(detector)
+            if !waitingForWindow { manager.windows = [window(bundle: "a", pid: 501)] }
+            var result: RestoreOutcome?
+            store.restoreSnapshot(snapshot([saved("a")]), windowManager: manager,
+                                  windowFilter: WindowFilter(configuration: .empty)) { result = $0 }
+            let moves = manager.moves
+            detector.setStateForTesting(screens: [], profileKey: "main",
+                liveGeometry: [.init(displayID: 5, frame: CGRect(x: 0, y: 0, width: 1600, height: 900))])
+            manager.windows = [window(bundle: "a", pid: 501)]
+            scheduler.runNext()
+            XCTAssertEqual(manager.moves, moves)
+            XCTAssertEqual(result?.canceled, true)
+            XCTAssertFalse(store.isRestoreInFlight)
+        }
     }
 }

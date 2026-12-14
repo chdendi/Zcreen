@@ -6,6 +6,9 @@ final class Orchestrator: ObservableObject {
 
     @Published private var undo: LayoutUndo?
     @Published private var outcome: RestoreOutcome?
+    // Delay replacing Undo until a command actually moves a window. A no-op
+    // Restore or a failed AX write should leave the previous action available.
+    private var replaceUndoOnMove = false
     private var recordingRestore = false
     private var automaticRestore = false
     private var ruleMoveCount = 0
@@ -36,6 +39,7 @@ final class Orchestrator: ObservableObject {
     private var autoSaveTimer: Timer?
     private var screenSaveGeneration: UInt64 = 0
     private var isScreenReconfiguring = false
+    private var needsStableRestore = false
     /// Last begin / completion event, used by the watchdog that unsticks `isScreenReconfiguring`.
     private var lastReconfigActivityAt: Date?
     /// When a capture last ran. The periodic save skips its AX sweep if the user has not
@@ -53,6 +57,7 @@ final class Orchestrator: ObservableObject {
         },
         onSettled: { [weak self] in
             guard let self else { return }
+            guard !self.needsStableRestore else { return }
             self.isScreenReconfiguring = false
             self.didSettle()
         }
@@ -144,31 +149,38 @@ final class Orchestrator: ObservableObject {
         self.now = now
         self.secondsSinceLastUserInput = secondsSinceLastUserInput
 
+        snapshotStore.onStaleDisplays = { [weak self] in
+            self?.waitForStableDisplays()
+        }
         snapshotService.onRestoreFinished = { [weak self] result in
             guard let self, self.recordingRestore else { return }
             self.showOutcome(result)
         }
         snapshotStore.onRestoreMove = { [weak self] window, before, after in
             guard let self, self.recordingRestore else { return }
-            self.undo?.record(window, from: before, to: after)
+            self.recordMove(window, from: before, to: after)
         }
         ruleApplyService.onRuleBatch = { [weak self] requested in
             guard let self, self.recordingRestore else { return }
             self.ruleMoveCount += requested
             if let outcome = self.outcome { self.showOutcome(outcome) }
         }
-        ruleApplyService.onMove = { [weak self] window, before, after in
-            self?.undo?.record(window, from: before, to: after)
+        ruleApplyService.onMove = { [weak self] move in
+            self?.recordMove(move.window, from: move.before, to: move.after)
+        }
+        resolvedSnapBarController.onUserDrag = { [weak self] window in
+            guard let self, self.snapshotStore.isRestoreInFlight else { return }
+            self.snapshotService.userDidSnap(window)
+            if !self.snapshotStore.isRestoreInFlight, self.outcome == nil {
+                self.lastAction = "Kept your window position"
+            }
         }
         resolvedSnapBarController.onUserSnap = { [weak self] window, before, after in
             guard let self else { return }
             self.ruleApplyService.cancelPendingWork()
             self.snapshotService.userDidSnap(window)
-            self.resetAction()
-            if let before {
-                self.undo = LayoutUndo(topology: self.screenDetector.topologyFingerprint)
-                self.undo?.record(window, from: before, to: after)
-            }
+            self.resetAction(keepingUndo: true)
+            if let before { self.recordMove(window, from: before, to: after) }
             self.lastAction = "Window snapped"
         }
         resolvedMenuState.$autoApplyOnAppLaunch.dropFirst().filter { !$0 }.sink { [weak self] _ in
@@ -176,7 +188,9 @@ final class Orchestrator: ObservableObject {
             self?.ruleApplyService.cancelLaunches()
         }.store(in: &cancellables)
         resolvedMenuState.$autoApplyOnScreenChange.dropFirst().filter { !$0 }.sink { [weak self] _ in
-            guard let self, self.automaticRestore else { return }
+            guard let self else { return }
+            self.needsStableRestore = false
+            guard self.automaticRestore else { return }
             if self.snapshotStore.cancelRestore() { self.lastAction = "Automatic restore cancelled" }
             self.ruleApplyService.cancelRetries()
             self.automaticRestore = false
@@ -225,8 +239,18 @@ final class Orchestrator: ObservableObject {
         return true
     }
 
-    private func resetAction() {
-        undo = nil
+    private func recordMove(_ window: AXUIElement, from before: CGRect, to after: CGRect) {
+        guard !before.isClose(to: after, tolerance: Constants.Restore.inPlaceTolerance) else { return }
+        if replaceUndoOnMove || undo == nil {
+            undo = LayoutUndo(topology: screenDetector.topologyFingerprint)
+            replaceUndoOnMove = false
+        }
+        undo?.record(window, from: before, to: after)
+    }
+
+    private func resetAction(keepingUndo: Bool = false) {
+        if !keepingUndo { undo = nil }
+        replaceUndoOnMove = true
         outcome = nil
         ruleMoveCount = 0
         recordingRestore = false
@@ -236,9 +260,8 @@ final class Orchestrator: ObservableObject {
     private func beginAction(automatic: Bool = false) {
         snapshotStore.cancelRestore()
         ruleApplyService.cancelPendingWork()
-        resetAction()
+        resetAction(keepingUndo: !automatic)
         automaticRestore = automatic
-        undo = LayoutUndo(topology: screenDetector.topologyFingerprint)
     }
 
     func rulePreview() -> [RuleApplyService.RulePreview] { ruleApplyService.preview() }
@@ -271,7 +294,8 @@ final class Orchestrator: ObservableObject {
         // An empty restore can finish synchronously. Do not overwrite its result.
         let result = snapshotService.restoreCurrentLayout(resetProtection: resetProtection)
         switch result {
-        case .restored: _ = ruleApplyService.applyRulesIfAvailable()
+        case .restored:
+            if !needsStableRestore { _ = ruleApplyService.applyRulesIfAvailable() }
         case .missing:
             recordingRestore = false
             lastAction = result.statusMessage
@@ -315,6 +339,7 @@ final class Orchestrator: ObservableObject {
         ruleApplyService.cancelPendingWork()
         resetAction()
         let counts = undo.revert(using: windowManager, currentTopology: screenDetector.topologyFingerprint,
+                                 displaysAreStable: screenDetector.liveGeometryMatchesScreens,
                                  onReverted: snapshotService.userDidSnap)
         lastAction = "Undo: \(counts.restored) restored · \(counts.skipped) skipped"
         if counts.restored > 0 { autoSaveCurrentLayout(trigger: .snapBar) }
@@ -376,12 +401,14 @@ final class Orchestrator: ObservableObject {
 
     private func handleSuspend() {
         snapBarController.cancelDrag()
+        let interrupted = needsStableRestore || snapshotStore.isRestoreInFlight || ruleApplyService.hasPendingRetries
+        needsStableRestore = false
         // Windows are still where the user left them. Persist them now: periodic saves
         // stop while suspended, and the last one may be up to 15 seconds old.
         if !isScreenReconfiguring, !wakeSettle.isActive {
             _ = captureLayout(trigger: .suspend, force: false)
         }
-        wakeSettle.suspend(interruptedRestore: snapshotStore.isRestoreInFlight || ruleApplyService.hasPendingWork)
+        wakeSettle.suspend(interruptedRestore: interrupted)
         resetAction()
 
         snapshotStore.cancelRestore()
@@ -432,11 +459,25 @@ final class Orchestrator: ObservableObject {
         markScreenReconfiguring()
     }
 
+    private func waitForStableDisplays() {
+        ruleApplyService.cancelPendingWork()
+        markScreenReconfiguring()
+        needsStableRestore = menuState.autoApplyOnScreenChange
+        screenSaveGeneration &+= 1
+        lastAction = "Waiting for displays to settle"
+        scheduleDelayedAutoSave(trigger: .screenChange, delay: Constants.Timing.screenChangeAutoSaveDelay)
+    }
+
     func handleScreenChange(newProfileKey: String) {
+        needsStableRestore = false
         beginAction(automatic: true)
         markScreenReconfiguring()
         screenSaveGeneration &+= 1
         guard !powerMonitor.isSuspended else { return }
+        guard screenDetector.liveGeometryMatchesScreens() else {
+            waitForStableDisplays()
+            return
+        }
         scheduleDelayedAutoSave(trigger: .screenChange, delay: Constants.Timing.screenChangeAutoSaveDelay)
         guard ensureAccessibilityPermission(promptIfNeeded: false) else { return }
 
@@ -451,7 +492,7 @@ final class Orchestrator: ObservableObject {
         )
         switch restoreResult {
         case .restored:
-            if let moveCount = ruleApplyService.applyRulesIfAvailable() {
+            if !needsStableRestore, let moveCount = ruleApplyService.applyRulesIfAvailable() {
                 Log.rule.info("Applied \(moveCount) rule moves after snapshot restore")
             }
         case .missing:
@@ -507,6 +548,16 @@ final class Orchestrator: ObservableObject {
         ruleApplyService.handleAppLaunch(bundleId: bundleId, appName: appName) { [weak self] result in
             guard let self, let result else { return }
 
+            if !result.placements.isEmpty {
+                // A launch that overlaps restore belongs to that operation. A later
+                // standalone launch creates its own undoable batch, including all windows.
+                if !self.snapshotStore.isRestoreInFlight && !self.ruleApplyService.hasPendingRetries {
+                    self.resetAction(keepingUndo: true)
+                }
+                for move in result.placements {
+                    self.recordMove(move.window, from: move.before, to: move.after)
+                }
+            }
             self.lastAction = result.statusMessage
             self.scheduleDelayedAutoSave(trigger: .appLaunch, delay: Constants.Timing.appLaunchAutoSaveDelay)
         }
@@ -543,6 +594,14 @@ final class Orchestrator: ObservableObject {
             guard let self, self.screenSaveGeneration == generation,
                   self.screenDetector.profileKey == profileKey else { return }
             if trigger == .screenChange, self.isScreenReconfiguring {
+                guard self.screenDetector.liveGeometryMatchesScreens() else {
+                    self.needsStableRestore = self.menuState.autoApplyOnScreenChange
+                    return
+                }
+                if self.needsStableRestore {
+                    self.handleScreenChange(newProfileKey: profileKey)
+                    return
+                }
                 self.isScreenReconfiguring = false
                 if !self.wakeSettle.isActive { self.didSettle() }
             }
@@ -579,6 +638,10 @@ final class Orchestrator: ObservableObject {
                     return "refreshed stale display configuration"
                 }
                 _ = screenSessionService.recordScreenChange(to: key)
+            }
+            if needsStableRestore {
+                handleScreenChange(newProfileKey: screenDetector.profileKey)
+                return "restoring after displays stabilized"
             }
             Log.screen.warning("Display reconfiguration flag still set \(Int(now().timeIntervalSince(lastActivity)))s after the last display event; clearing it")
             isScreenReconfiguring = false

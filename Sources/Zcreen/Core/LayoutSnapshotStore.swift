@@ -61,6 +61,7 @@ class LayoutSnapshotStore: ObservableObject {
     /// run is still the active one, so a newer restore or a cancel silently ends older chains.
     private var activeRestore: RestoreRun?
     var onRestoreMove: ((AXUIElement, CGRect, CGRect) -> Void)?
+    var onStaleDisplays: (() -> Void)?
     /// Per profile: the AX element each saved entry was captured from in this session.
     private var windowIdentities: [String: [(snapshot: WindowSnapshot, element: AXUIElement)]] = [:]
     private let scheduleAfter: (TimeInterval, @escaping () -> Void) -> Void
@@ -284,17 +285,32 @@ class LayoutSnapshotStore: ObservableObject {
         let run = RestoreRun(profileKey: snapshot.profileKey, profileLabel: snapshot.profileLabel,
                              windowManager: windowManager, excludeAppMatchers: excludeAppMatchers,
                              windowFilter: windowFilter, pending: savedWindows, completion: completion)
+        run.topology = screenDetector?.topologyFingerprint
         activeRestore = run
         restoreAttempt(run, attempt: 0)
     }
 
+    /// A display notification may still be waiting on the main queue when an
+    /// earlier retry or final verification is due. Never replay stale coordinates.
+    private func canContinue(_ run: RestoreRun) -> Bool {
+        guard run === activeRestore else { return false }
+        guard let detector = screenDetector else { return true }
+        guard detector.topologyFingerprint == run.topology, detector.liveGeometryMatchesScreens() else {
+            cancelRestore()
+            onStaleDisplays?()
+            return false
+        }
+        return true
+    }
+
     private func restoreAttempt(_ run: RestoreRun, attempt: Int) {
-        guard run === activeRestore else { return }
+        guard canContinue(run) else { return }
         let available = run.windowManager.getWindows(bundleIds: Set(run.pending.map(\.bundleId))).filter { window in
             run.windowFilter.allows(window: window) && !run.isCompleted(window.axWindow) &&
                 !isExcluded(bundleId: window.bundleId, appName: window.appName,
                             excludeAppMatchers: run.excludeAppMatchers)
         }
+        guard canContinue(run) else { return }
         let currentScreens = currentScreensSnapshot()
         let activeApps = runningBundleIds()
         let savedByBundle = Dictionary(grouping: run.pending, by: \.bundleId)
@@ -340,8 +356,10 @@ class LayoutSnapshotStore: ObservableObject {
                     continue
                 }
                 Log.snapshot.info("RESTORE: \(label) '\(name)' [score=\(assignment.score)] → \(target)")
-                onRestoreMove?(window.axWindow, window.frame, target)
-                run.windowManager.moveWindow(window.axWindow, toFrame: target)
+                let actual = run.windowManager.moveAndReadBack(window.axWindow, toFrame: target)
+                if let actual, !actual.isClose(to: window.frame, tolerance: Constants.Restore.inPlaceTolerance) {
+                    onRestoreMove?(window.axWindow, window.frame, actual)
+                }
                 run.moved.append((window: window.axWindow, saved: savedWindow, target: target))
                 requested += 1
             }
@@ -377,15 +395,17 @@ class LayoutSnapshotStore: ObservableObject {
             return
         }
         scheduleAfter(Constants.Timing.restoreVerifyDelay) { [weak self] in
-            guard let self, run === self.activeRestore else { return }
+            guard let self, self.canContinue(run) else { return }
             var drifted: [RestoreOutcome.Drifted] = []
             for move in run.moved {
                 var actual = run.windowManager.frame(of: move.window)
                 if let frame = actual, !frame.isClose(to: move.target, tolerance: Constants.Restore.driftTolerance) {
                     let name = move.saved.appName
                     Log.snapshot.info("RESTORE: '\(name)' drifted to \(frame); re-applying \(move.target)")
-                    run.windowManager.moveWindow(move.window, toFrame: move.target)
-                    actual = run.windowManager.frame(of: move.window)
+                    actual = run.windowManager.moveAndReadBack(move.window, toFrame: move.target)
+                    if let actual, !actual.isClose(to: frame, tolerance: Constants.Restore.inPlaceTolerance) {
+                        self.onRestoreMove?(move.window, frame, actual)
+                    }
                 }
                 if actual?.isClose(to: move.target, tolerance: Constants.Restore.driftTolerance) != true {
                     drifted.append(.init(window: move.window, saved: move.saved, frame: actual, target: move.target))
@@ -626,6 +646,7 @@ private final class RestoreRun {
     let windowFilter: WindowFilter
     let completion: ((RestoreOutcome) -> Void)?
     var pending: [WindowSnapshot]
+    var topology: String?
     var ambiguousBundles = Set<String>()
     var inactiveWindowCount = 0
     private var snapped: [AXUIElement] = []

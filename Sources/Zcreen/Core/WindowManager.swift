@@ -146,6 +146,15 @@ class WindowManager {
         return try? readFrame(window, pid: pid)
     }
 
+    /// Undo addresses an existing AX element directly, so it bypasses inventory filters.
+    /// If the window has closed, is minimized or cannot be queried, leave it alone.
+    func isAvailableForUndo(_ window: AXUIElement) -> Bool {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(window, &pid) == .success, pid > 0,
+              let minimized = try? read(window, kAXMinimizedAttribute, pid: pid) as? Bool else { return false }
+        return !minimized
+    }
+
     func getWindows(bundleId: String) -> [WindowInfo] {
         guard AccessibilityHelper.isTrusted else { return [] }
         return enumerateWindows { $0.bundleIdentifier == bundleId }.windows
@@ -168,6 +177,13 @@ class WindowManager {
         case constrained(CGRect)
         case failed
         case unconfirmed
+    }
+
+    /// Record the observed result, including a constrained size, never the requested frame.
+    /// A timed-out operation already placed this PID in backoff, so frame(of:) won't retry it.
+    func moveAndReadBack(_ window: AXUIElement, toFrame frame: CGRect) -> CGRect? {
+        moveWindow(window, toFrame: frame)
+        return self.frame(of: window)
     }
 
     func moveWindow(_ window: AXUIElement, toFrame frame: CGRect) {

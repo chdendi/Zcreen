@@ -119,6 +119,33 @@ extension WindowManagerTests {
         XCTAssertEqual(io.reads.count, 1)
     }
 
+    func testUndoRequiresReadableNonMinimizedStateAndRespectsBackoff() {
+        let io = StubAX()
+        let manager = WindowManager(ax: io.access)
+        XCTAssertFalse(manager.isAvailableForUndo(io.window), "Unknown minimization state")
+        io.minimized = true
+        XCTAssertFalse(manager.isAvailableForUndo(io.window))
+        io.minimized = false
+        XCTAssertTrue(manager.isAvailableForUndo(io.window))
+        io.readTimeout = kAXMinimizedAttribute
+        XCTAssertFalse(manager.isAvailableForUndo(io.window))
+        let reads = io.reads
+        XCTAssertFalse(manager.isAvailableForUndo(io.window))
+        XCTAssertEqual(io.reads, reads)
+        XCTAssertTrue(io.writes.isEmpty)
+    }
+
+    func testUndoReadbackUsesConstrainedFrameAndStopsOnTimeout() {
+        let io = StubAX()
+        let manager = WindowManager(ax: io.access)
+        let requested = io.frame.insetBy(dx: 50, dy: 50)
+        XCTAssertEqual(manager.moveAndReadBack(io.window, toFrame: requested), io.frame)
+        io.writeTimeout = kAXPositionAttribute
+        io.reads = []
+        XCTAssertNil(manager.moveAndReadBack(io.window, toFrame: requested))
+        XCTAssertEqual(io.reads, ["AXEnhancedUserInterface"])
+    }
+
     func testPlacementDistinguishesReadbackFromRequest() {
         let io = StubAX()
         let manager = WindowManager(ax: io.access)
@@ -140,6 +167,7 @@ private final class StubAX {
     var readTimeout: String?
     var writeTimeout: String?
     var enhanced = false
+    var minimized: Bool?
 
     var access: WindowManager.AXAccess {
         WindowManager.AXAccess(read: { [self] _, attribute in
@@ -150,6 +178,9 @@ private final class StubAX {
             var size = frame.size
             switch key {
             case "AXEnhancedUserInterface": return (.success, enhanced as NSNumber)
+            case kAXMinimizedAttribute:
+                guard let minimized else { return (.attributeUnsupported, nil) }
+                return (.success, minimized as NSNumber)
             case kAXWindowsAttribute: return (.success, [window] as NSArray)
             case kAXPositionAttribute: return (.success, AXValueCreate(.cgPoint, &origin))
             case kAXSizeAttribute: return (.success, AXValueCreate(.cgSize, &size))

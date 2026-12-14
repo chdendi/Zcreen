@@ -28,10 +28,17 @@ final class RuleApplyService {
         }
     }
 
+    struct Move {
+        let window: AXUIElement
+        let before: CGRect
+        let after: CGRect
+    }
+
     struct AppLaunchResult {
         let appName: String
         let targetScreenAlias: String
         let moveCount: Int
+        let placements: [Move]
 
         var statusMessage: String {
             moveCount == 0 ? "\(appName) already on \(targetScreenAlias)" : "Requested \(appName) → \(targetScreenAlias)"
@@ -47,12 +54,13 @@ final class RuleApplyService {
     private let runningApps: () -> [RunningApp]
     private let onRestoreOutcome: ((RestoreOutcome) -> Void)?
     var onRuleBatch: ((Int) -> Void)?
-    var onMove: ((AXUIElement, CGRect, CGRect) -> Void)?
+    var onMove: ((Move) -> Void)?
     private var retryGeneration: UInt64 = 0
     private var launchGeneration: UInt64 = 0
     private var pendingLaunches = 0
     private var pendingRetries = 0
-    var hasPendingWork: Bool { pendingLaunches > 0 || pendingRetries > 0 }
+    var hasPendingRetries: Bool { pendingRetries > 0 }
+    var hasPendingWork: Bool { pendingLaunches > 0 || hasPendingRetries }
 
     func cancelLaunches() {
         launchGeneration &+= 1
@@ -178,6 +186,7 @@ final class RuleApplyService {
         }
 
         let generation = launchGeneration
+        let topology = screenSession.screenDetector.topologyFingerprint
         waitForWindows(
             bundleId: matchedBundleId,
             generation: generation,
@@ -186,15 +195,19 @@ final class RuleApplyService {
                 let currentConfig = self.configManager.configuration
                 let targets = self.destinations(currentConfig)
                 guard generation == self.launchGeneration,
+                      topology == self.screenSession.screenDetector.topologyFingerprint,
                       let index = targets.index(bundleId: matchedBundleId, name: appName),
                       let screen = targets.rules[index].screen else {
                     completion(nil)
                     return
                 }
-                let moves = self.applyWindows(windows, to: screen, configuration: currentConfig, recordMove: false)
+                var placements: [Move] = []
+                let moves = self.applyWindows(windows, to: screen, configuration: currentConfig) {
+                    placements.append($0)
+                }
                 completion(AppLaunchResult(appName: appName ?? "app",
                                            targetScreenAlias: targets.rules[index].match.targetScreenAlias,
-                                           moveCount: moves))
+                                           moveCount: moves, placements: placements))
             },
             onTimeout: {
                 completion(nil)
@@ -207,7 +220,8 @@ final class RuleApplyService {
                                 attempt: Int = 1,
                                 action: @escaping ([WindowManager.WindowInfo]) -> Void,
                                 onTimeout: (() -> Void)? = nil) {
-        guard generation == launchGeneration else { onTimeout?(); return }
+        guard generation == launchGeneration, screenSession.screenDetector.liveGeometryMatchesScreens()
+        else { onTimeout?(); return }
         let windows = windowManager.getWindows(bundleId: bundleId,
             filter: WindowFilter(configuration: configManager.configuration))
         if !windows.isEmpty {
@@ -236,6 +250,7 @@ final class RuleApplyService {
     /// - Parameter retryAttempt: nil disables retries (manual "apply rules").
     private func applyResolvedRules(configuration: Configuration, retryAttempt: Int? = nil,
                                     pending: Set<String>? = nil) -> Int {
+        guard screenSession.screenDetector.liveGeometryMatchesScreens() else { return 0 }
         let targets = destinations(configuration)
         let filter = WindowFilter(configuration: configuration)
         let windows = pending.map { windowManager.getWindows(bundleIds: $0, filter: filter) }
@@ -246,7 +261,7 @@ final class RuleApplyService {
             guard let win = appWindows.first,
                   let index = targets.index(bundleId: win.bundleId, name: win.appName),
                   let screen = targets.rules[index].screen else { continue }
-            applied += applyWindows(appWindows, to: screen, configuration: configuration)
+            applied += applyWindows(appWindows, to: screen, configuration: configuration, recordMove: onMove)
         }
 
         onRuleBatch?(applied)
@@ -262,11 +277,13 @@ final class RuleApplyService {
         guard !waiting.isEmpty else { return applied }
 
         let generation = retryGeneration
+        let topology = screenSession.screenDetector.topologyFingerprint
         pendingRetries += 1
         let delay = Constants.Timing.snapshotRetryBaseDelay * pow(2, Double(attempt))
         scheduleAfter(delay) { [weak self] in
             guard let self, generation == self.retryGeneration else { return }
             self.pendingRetries -= 1
+            guard topology == self.screenSession.screenDetector.topologyFingerprint else { return }
             let current = self.configManager.configuration
             guard !current.effectiveRules.isEmpty else { return }
             _ = self.applyResolvedRules(configuration: current, retryAttempt: attempt + 1, pending: waiting)
@@ -275,7 +292,12 @@ final class RuleApplyService {
     }
 
     private func applyWindows(_ windows: [WindowManager.WindowInfo], to targetScreen: ScreenInfo,
-                              configuration: Configuration, recordMove: Bool = true) -> Int {
+                              configuration: Configuration, recordMove: ((Move) -> Void)?) -> Int {
+        guard screenSession.screenDetector.liveGeometryMatchesScreens() else { return 0 }
+        func record(_ win: WindowManager.WindowInfo, _ frame: CGRect?) {
+            guard let frame, !win.frame.isClose(to: frame, tolerance: Constants.Restore.inPlaceTolerance) else { return }
+            recordMove?(Move(window: win.axWindow, before: win.frame, after: frame))
+        }
         let screens = screenSession.currentScreens
         let windowFilter = WindowFilter(configuration: configuration)
         let profileKey = screenSession.currentProfileKey
@@ -313,8 +335,9 @@ final class RuleApplyService {
                     verified.append(.init(window: win.axWindow, saved: saved))
                     continue
                 }
-                if recordMove { onMove?(win.axWindow, win.frame, target) }
-                windowManager.moveWindow(win.axWindow, toFrame: target)
+                // An application may impose a minimum size or refuse the request.
+                // Undo must compare with the observed frame, never the requested one.
+                record(win, windowManager.moveAndReadBack(win.axWindow, toFrame: target))
                 // A request is not proof that AX honored the move. The next capture
                 // confirms the target or records where the window actually settled.
                 unverified.append(.init(window: win.axWindow, saved: saved, frame: nil, target: target))
@@ -336,9 +359,7 @@ final class RuleApplyService {
             if isOnTarget { continue }
 
             windowManager.moveWindowToScreen(win.axWindow, currentFrame: win.frame, targetScreen: targetScreen)
-            if recordMove, let onMove, let actual = windowManager.frame(of: win.axWindow) {
-                onMove(win.axWindow, win.frame, actual)
-            }
+            if recordMove != nil { record(win, windowManager.frame(of: win.axWindow)) }
             applied += 1
         }
 

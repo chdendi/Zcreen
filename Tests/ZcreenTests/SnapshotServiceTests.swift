@@ -510,3 +510,60 @@ private final class StubSnapshotStore: LayoutSnapshotStore {
                               incompleteBundleIds: incompleteBundleIds, minimizedElements: minimized)
     }
 }
+
+extension SnapshotServiceTests {
+    func testCarriedSlotsDoNotCountAsLiveWindowsWhenAdmittingANewOne() {
+        let fixture = makeFixture()
+        let a = makeWindow(bundleId: "a", title: "A", x: 10)
+        let b = makeWindow(bundleId: "a", title: "B", x: 400)
+        let c = makeWindow(bundleId: "a", title: "C", x: 600)
+        capture(fixture, [(a, AXUIElementCreateApplication(930)), (b, AXUIElementCreateApplication(931))])
+        _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+        fixture.service.recordRestoreOutcome(.init(profileKey: "main", placedCount: 1, drifted: [],
+                                                  orphans: [], unresolved: [a]))
+        capture(fixture, [(c, AXUIElementCreateApplication(932))])
+        _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows.map(\.windowTitle), ["A", "B"])
+        XCTAssertTrue(fixture.service.needsConfirmationCapture)
+        _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows.map(\.windowTitle), ["A", "B", "C"])
+    }
+
+    func testInterveningIncompleteInventoryDoesNotForgetSnapDuringRetry() {
+        let fixture = makeFixture()
+        let saved = makeWindow(bundleId: "a", title: "Document", x: 10)
+        let snapped = makeWindow(bundleId: "a", title: "Document", x: 500)
+        let window = AXUIElementCreateApplication(933)
+        fixture.store.storedSnapshots["main"] = makeSnapshot(windows: [saved])
+        fixture.service.recordRestoreOutcome(.init(profileKey: "main", placedCount: 0, drifted: [],
+                                                  orphans: [], unresolved: [saved]))
+        fixture.service.userDidSnap(window)
+        let otherApp = makeWindow(bundleId: "b", title: "Other", x: 700)
+        fixture.store.incompleteBundleIds = ["a"]
+        capture(fixture, [(otherApp, AXUIElementCreateApplication(934))])
+        _ = fixture.service.saveCurrentLayout(trigger: .snapBar, force: false)
+        fixture.store.incompleteBundleIds = []
+        capture(fixture, [(snapped, window)])
+        _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows.first?.frame.x, 500)
+    }
+}
+
+extension SnapshotServiceTests {
+    func testManualConfirmationCannotEraseExplicitAXFailures() {
+        let fixture = makeFixture()
+        let a = makeWindow(bundleId: "a", title: "A", x: 10)
+        let b = makeWindow(bundleId: "a", title: "B", x: 400)
+        let moved = makeWindow(bundleId: "a", title: "A", x: 90)
+        let first = AXUIElementCreateApplication(935)
+        capture(fixture, [(a, first), (b, AXUIElementCreateApplication(936))])
+        _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+        capture(fixture, [(moved, first)])
+        fixture.store.incompleteBundleIds = ["a"]
+        _ = fixture.service.saveCurrentLayout(trigger: .manual, force: true)
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows, [moved, b])
+        fixture.store.incompleteBundleIds = []
+        _ = fixture.service.saveCurrentLayout(trigger: .manual, force: true)
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows, [moved])
+    }
+}

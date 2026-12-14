@@ -1120,6 +1120,7 @@ private final class TestWindowManager: WindowManager {
     var windowsByBundle: [String: [WindowInfo]] = [:]
     var liveFrame: CGRect?
     override func frame(of window: AXUIElement) -> CGRect? { liveFrame }
+    override func isAvailableForUndo(_ window: AXUIElement) -> Bool { true }
     private(set) var moveToScreenCallCount = 0
     private(set) var movedFrames: [CGRect] = []
 
@@ -1366,5 +1367,74 @@ extension OrchestratorTests {
         XCTAssertFalse(o.canRetry)
         o.undoLastAction()
         XCTAssertEqual(wm.movedFrames, [saved.windows[0].frame.cgRect, initial])
+    }
+}
+
+extension OrchestratorTests {
+    func testAutomaticRestoreWaitsForMatchingLiveGeometryBeforeMovingOrSaving() {
+        let detector = makeScreenDetector(screen: makeScreen(), profileKey: "main", profileLabel: "Main")
+        let store = TestSnapshotStore()
+        let scheduler = TestScheduler()
+        let orchestrator = makeOrchestrator(screenDetector: detector,
+            configManager: ConfigManager(loadFromDisk: false, configDirectory: tempDirectory()),
+            snapshotStore: store, scheduler: scheduler)
+        store.storedSnapshots["main"] = makeLayoutSnapshot(profileKey: "main", profileLabel: "Main", titles: ["One"])
+        detector.setStateForTesting(screens: [makeScreen()], profileKey: "main", profileLabel: "Main",
+            liveGeometry: [.init(displayID: 5, frame: CGRect(x: 0, y: 0, width: 1600, height: 900))])
+        orchestrator.handleScreenChange(newProfileKey: "main")
+        XCTAssertEqual(store.restoreCallCount, 0)
+        XCTAssertEqual(store.saveCallCount, 0)
+        detector.setStateForTesting(screens: [makeScreen()], profileKey: "main", profileLabel: "Main")
+        scheduler.runAll()
+        XCTAssertEqual(store.restoreCallCount, 1)
+        XCTAssertEqual(store.saveCallCount, 0)
+    }
+
+    func testLaunchPollingAloneDoesNotCauseAFullRestoreAfterUnlock() {
+        let detector = makeScreenDetector(screen: makeScreen(), profileKey: "main", profileLabel: "Main")
+        let config = ConfigManager(loadFromDisk: false, configDirectory: tempDirectory())
+        config.setStateForTesting(configuration: Configuration(version: 1,
+            screens: [.init(alias: "main", nameContains: "Built-in")],
+            rules: [.init(app: .init(bundleId: "com.test.app", nameContains: nil),
+                          targetScreen: "main", profileOverrides: nil)], profiles: nil, windowFilter: nil))
+        let store = TestSnapshotStore()
+        let scheduler = TestScheduler()
+        let power = PowerStateMonitor(observe: false)
+        let orchestrator = makeOrchestrator(screenDetector: detector, configManager: config,
+            snapshotStore: store, scheduler: scheduler, powerMonitor: power)
+        store.storedSnapshots["main"] = makeLayoutSnapshot(profileKey: "main", profileLabel: "Main", titles: ["One"])
+        orchestrator.handleAppLaunch(bundleId: "com.test.app", appName: "Test")
+        XCTAssertEqual(scheduler.delays.count, 1)
+        power.simulateScreenLocked(true)
+        power.simulateScreenLocked(false)
+        scheduler.runAll()
+        XCTAssertEqual(store.restoreCallCount, 0)
+    }
+}
+
+extension OrchestratorTests {
+    func testManualDragBeforeVerificationIsNotReversedWhenReleasedOutsideSnapBar() {
+        let root = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let detector = makeScreenDetector(screen: makeScreen(), profileKey: "desk", profileLabel: "Desk")
+        let manager = TestWindowManager()
+        let window = makeWindowInfo(bundleId: "com.test.app", title: "Editor",
+                                    frame: CGRect(x: 200, y: 200, width: 700, height: 600))
+        manager.windowsByBundle["com.test.app"] = [window]
+        let scheduler = TestScheduler()
+        let store = LayoutSnapshotStore(snapshotDirectory: root, loadExisting: false,
+            scheduleAfter: { scheduler.schedule(after: $0, $1) }, runningBundleIds: { ["com.test.app"] })
+        XCTAssertTrue(store.save(snapshot: makeLayoutSnapshot(profileKey: "desk", profileLabel: "Desk", titles: ["Editor"])))
+        let orchestrator = makeOrchestrator(screenDetector: detector,
+            configManager: ConfigManager(loadFromDisk: false, configDirectory: root),
+            windowManager: manager, snapshotStore: store, scheduler: scheduler)
+        orchestrator.restoreCurrentLayout()
+        XCTAssertTrue(store.isRestoreInFlight)
+        manager.liveFrame = window.frame.offsetBy(dx: 60, dy: 80)
+        orchestrator.snapBarController.onUserDrag?(window.axWindow)
+        scheduler.runAll()
+        XCTAssertEqual(manager.movedFrames.count, 1)
+        XCTAssertFalse(store.isRestoreInFlight)
+        XCTAssertEqual(orchestrator.lastAction, "Kept your window position")
     }
 }

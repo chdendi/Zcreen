@@ -523,4 +523,8 @@ private final class RestoreCountingWindowManager: WindowManager {
     override func moveWindow(_ window: AXUIElement, toFrame frame: CGRect, constrainedTo bounds: CGRect? = nil) {
         moveWindowCallCount += 1
     }
+
+    override func frame(of window: AXUIElement) -> CGRect? {
+        windows.first { CFEqual($0.axWindow, window) }?.frame
+    }
 }

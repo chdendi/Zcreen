@@ -382,6 +382,10 @@ final class RuleApplyServiceTests: XCTestCase {
 
 private final class RuleTestWindowManager: WindowManager {
     var windows: [WindowInfo] = []
+    var readBack: CGRect?
+    var acceptWrites = false
+    override func frame(of window: AXUIElement) -> CGRect? { readBack }
+    override func isAvailableForUndo(_ window: AXUIElement) -> Bool { true }
     private(set) var moves: [(window: AXUIElement, frame: CGRect)] = []
     private(set) var fallbackMoves: [(window: AXUIElement, targetScreen: ScreenInfo)] = []
 
@@ -397,6 +401,7 @@ private final class RuleTestWindowManager: WindowManager {
 
     override func moveWindow(_ window: AXUIElement, toFrame frame: CGRect, constrainedTo bounds: CGRect? = nil) {
         moves.append((window, frame))
+        if acceptWrites { readBack = frame }
     }
 
     override func moveWindowToScreen(_ window: AXUIElement, currentFrame: CGRect, targetScreen: ScreenInfo) {
@@ -550,6 +555,66 @@ extension RuleApplyServiceTests {
             rules: config.rules, profiles: config.profiles, windowFilter: filter))
         XCTAssertEqual(f.service.applyRulesIfAvailable(), 0)
         XCTAssertTrue(f.service.preview().allSatisfy { $0.apps.isEmpty })
+        XCTAssertFalse(f.service.hasPendingWork)
+    }
+}
+
+extension RuleApplyServiceTests {
+    func testAppLaunchAndManualRulesUndoTheActualConstrainedPosition() {
+        for launch in [true, false] {
+            let f = makeFixture()
+            let win = runningWindow()
+            save([savedWindow(frame: portraitFrame, screen: f.portrait, screens: f.screens)], in: f)
+            f.manager.windows = [win]
+            // The app enforces a minimum size. Its final frame differs from the requested one.
+            f.manager.readBack = portraitFrame.insetBy(dx: -35, dy: -20)
+            let orchestrator = makeOrchestrator(f)
+            if launch {
+                orchestrator.handleAppLaunch(bundleId: bundleId, appName: "Ghostty")
+            } else {
+                orchestrator.applyAllRules()
+            }
+            XCTAssertTrue(orchestrator.canUndo)
+            f.manager.acceptWrites = true
+            orchestrator.undoLastAction()
+            XCTAssertEqual(f.manager.moves.map(\.frame), [portraitFrame, win.frame])
+            XCTAssertEqual(orchestrator.lastAction, "Undo: 1 restored · 0 skipped")
+            XCTAssertFalse(orchestrator.canUndo)
+        }
+    }
+
+    func testRejectedPlacementAndNoOpRulePreservePreviousUndo() {
+        let f = makeFixture()
+        let win = runningWindow()
+        f.manager.windows = [win]
+        save([savedWindow(frame: portraitFrame, screen: f.portrait, screens: f.screens)], in: f)
+        let orchestrator = makeOrchestrator(f)
+        f.manager.readBack = win.frame
+        orchestrator.applyAllRules()
+        XCTAssertFalse(orchestrator.canUndo)
+        let before = win.frame.offsetBy(dx: -100, dy: 0)
+        orchestrator.snapBarController.onUserSnap?(win.axWindow, before, win.frame)
+        orchestrator.applyAllRules()
+        XCTAssertTrue(orchestrator.canUndo)
+        f.manager.windows = []
+        orchestrator.applyAllRules()
+        f.manager.acceptWrites = true
+        orchestrator.undoLastAction()
+        XCTAssertEqual(f.manager.moves.last?.frame, before)
+        XCTAssertEqual(orchestrator.lastAction, "Undo: 1 restored · 0 skipped")
+    }
+
+    func testRetryAndLaunchPollDoNotMoveWindowsAgainstReplacedScreens() {
+        var work: [() -> Void] = []
+        let f = makeFixture(scheduleAfter: { _, task in work.append(task) },
+                            runningApps: { [.init(bundleId: self.bundleId, name: "Ghostty")] })
+        _ = f.service.applyRulesIfAvailable()
+        f.service.handleAppLaunch(bundleId: bundleId, appName: "Ghostty") { XCTAssertNil($0) }
+        XCTAssertEqual(work.count, 2)
+        f.detector.setStateForTesting(screens: [f.portrait], profileKey: "solo")
+        f.manager.windows = [runningWindow()]
+        work.forEach { $0() }
+        XCTAssertTrue(f.manager.moves.isEmpty && f.manager.fallbackMoves.isEmpty)
         XCTAssertFalse(f.service.hasPendingWork)
     }
 }

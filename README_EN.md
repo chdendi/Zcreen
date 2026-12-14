@@ -95,7 +95,7 @@ make install
 
 - **Save Layout** creates a checkpoint for the current displays. A successful save cancels earlier restore and rule retries. Wait for displays to settle after a change or wake.
 - **Restore** reports confirmed, unconfirmed and unmatched windows separately from windows of closed apps and requested rule moves. It leaves closed apps closed. **Retry Unconfirmed** rechecks the original windows and skips ones you have since moved.
-- **Undo** reverts the most recent snap, layout restore or manual rule application. It checks the window identity and position first. Changing displays, sleeping or saving manually clears this in-memory action.
+- **Undo** reverts the most recent snap, layout restore or rule placement, including automatic moves on app launch. It skips minimized windows and windows more than 2pt from their observed placement. Actions that move no windows preserve the previous undo record. Changing displays, sleeping or saving manually clears this in-memory action.
 - **Previous** restores the last distinct layout. **History** shows previews, timestamps and window counts for the current displays. Choosing a version archives the current layout first. Undo moves windows. Use History to switch saved versions.
 - **Config File** initially creates an empty configuration. See the [example](./config-example.json) for optional rules. The first matching rule with a connected destination wins. Either bundle ID or name can match. Use one profile per display count. If there is no saved layout, **Restore** leaves windows alone. Open **Rules…** and select **Apply Rules** to use rules independently.
 

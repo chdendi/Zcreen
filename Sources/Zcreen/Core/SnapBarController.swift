@@ -25,6 +25,7 @@ final class SnapBarController: ObservableObject {
     /// Called after a preset is applied, so the layout can be saved
     var onSnap: (() -> Void)?
     /// Synchronous: older restore work must relinquish this window before the delayed save.
+    var onUserDrag: ((AXUIElement) -> Void)?
     var onUserSnap: ((AXUIElement, CGRect?, CGRect) -> Void)?
 
     private let windowManager: WindowManager
@@ -245,6 +246,9 @@ final class SnapBarController: ObservableObject {
                     if motionSamples >= Constants.SnapBar.trackingTimeoutTicks { cancelDrag() }
                     return
                 }
+                // A confirmed manual drag supersedes delayed corrections even
+                // when the user releases outside the bar or presses Escape.
+                onUserDrag?(window)
             }
             dragState = .snapping
             if monitoringAllowed {

@@ -16,6 +16,8 @@ struct LayoutPreset: Equatable {
             width: relW * visibleFrame.width,
             height: relH * visibleFrame.height
         )
+        // Padded is a standalone layout. Only tile boundaries get a shared gap.
+        if relX > 0, relY > 0, relX + relW < 1, relY + relH < 1 { return f }
         let g = Constants.Layout.windowGap / 2
         // Add gap on inner edges only (not on screen edges)
         if relX > 0.01 { f.origin.x += g; f.size.width -= g }
@@ -121,7 +123,7 @@ extension PresetGroup {
     // MARK: Vertical Halves (portrait only)
 
     static let halvesVertical = PresetGroup(
-        id: "halves-v", label: "½",
+        id: "halves-v", label: "½ ↕",
         iconWidth: 68, iconHeight: 48,
         rects: [
             CGRect(x: 0.04, y: 0.04, width: 0.92, height: 0.44),

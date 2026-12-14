@@ -23,7 +23,7 @@ final class RuleApplyService {
             case .noRulesConfigured:
                 return "No rules configured"
             case let .applied(moveCount):
-                return "Applied \(moveCount) rule moves"
+                return "Rule moves requested: \(moveCount)"
             }
         }
     }
@@ -31,9 +31,10 @@ final class RuleApplyService {
     struct AppLaunchResult {
         let appName: String
         let targetScreenAlias: String
+        let moveCount: Int
 
         var statusMessage: String {
-            "Moved \(appName) to \(targetScreenAlias)"
+            moveCount == 0 ? "\(appName) already on \(targetScreenAlias)" : "Requested \(appName) → \(targetScreenAlias)"
         }
     }
 
@@ -45,18 +46,30 @@ final class RuleApplyService {
     private let scheduleAfter: (TimeInterval, @escaping () -> Void) -> Void
     private let runningApps: () -> [RunningApp]
     private let onRestoreOutcome: ((RestoreOutcome) -> Void)?
-    /// Shared cancellation token for launch polling and post-restore rule retries.
-    private var workGeneration: UInt64 = 0
-    /// Scheduled closures of the current generation that have not run yet.
-    private var pendingWorkCount = 0
-    var hasPendingWork: Bool { pendingWorkCount > 0 }
+    var onRuleBatch: ((Int) -> Void)?
+    var onMove: ((AXUIElement, CGRect, CGRect) -> Void)?
+    private var retryGeneration: UInt64 = 0
+    private var launchGeneration: UInt64 = 0
+    private var pendingLaunches = 0
+    private var pendingRetries = 0
+    var hasPendingWork: Bool { pendingLaunches > 0 || pendingRetries > 0 }
+
+    func cancelLaunches() {
+        launchGeneration &+= 1
+        pendingLaunches = 0
+    }
+
+    func cancelRetries() {
+        retryGeneration &+= 1
+        pendingRetries = 0
+    }
 
     /// Stops launch polling and rule retries. Returns whether any were still scheduled.
     @discardableResult
     func cancelPendingWork() -> Bool {
         let hadPendingWork = hasPendingWork
-        workGeneration &+= 1
-        pendingWorkCount = 0
+        cancelLaunches()
+        cancelRetries()
         return hadPendingWork
     }
 
@@ -78,12 +91,49 @@ final class RuleApplyService {
         self.onRestoreOutcome = onRestoreOutcome
     }
 
-    private func schedule(after delay: TimeInterval, generation: UInt64, _ work: @escaping () -> Void) {
-        pendingWorkCount += 1
-        scheduleAfter(delay) { [weak self] in
-            guard let self else { return }
-            if generation == self.workGeneration { self.pendingWorkCount -= 1 }
-            work()
+    struct RulePreview {
+        let matcher: String
+        let target: String
+        let screenName: String?
+        let apps: [String]
+    }
+
+    /// Resolve once per batch, in config order. A disconnected destination does
+    /// not claim the app. Explicit exclusions never enter the retry queue.
+    private struct Destinations {
+        let rules: [(match: RuleEngine.RuleMatch, screen: ScreenInfo?)]
+        let exclusions: [AppMatcher]
+
+        func index(bundleId: String?, name: String?) -> Int? {
+            guard !exclusions.contains(where: { $0.matches(bundleId: bundleId, appName: name) }) else { return nil }
+            return rules.firstIndex {
+                $0.screen != nil && $0.match.rule.app.matches(bundleId: bundleId, appName: name)
+            }
+        }
+    }
+
+    private func destinations(_ configuration: Configuration) -> Destinations {
+        let matches = ruleEngine.matchRules(configuration: configuration, screenCount: screenSession.screenCount)
+        return Destinations(rules: matches.map { match in
+            (match, screenSession.screenDetector.screenInfo(forAlias: match.targetScreenAlias, configuration: configuration))
+        }, exclusions: configuration.windowFilter?.excludedApps ?? [])
+    }
+
+    /// A preview only consults the application list. Reading window titles and
+    /// asking for Accessibility access can wait for a deliberate Apply.
+    func preview() -> [RulePreview] {
+        let targets = destinations(configManager.configuration)
+        var names = [Int: [String]]()
+        for app in runningApps() {
+            guard let index = targets.index(bundleId: app.bundleId, name: app.name) else { continue }
+            names[index, default: []].append(app.name ?? app.bundleId ?? "Unknown app")
+        }
+        return targets.rules.enumerated().map { index, entry in
+            let matcher = entry.match.rule.app
+            let label = [matcher.bundleId, matcher.nameContains.map { "name contains \($0)" }]
+                .compactMap { $0 }.joined(separator: " or ")
+            return RulePreview(matcher: label, target: entry.match.targetScreenAlias,
+                               screenName: entry.screen?.name, apps: names[index, default: []].sorted())
         }
     }
 
@@ -93,8 +143,7 @@ final class RuleApplyService {
             return .noRulesConfigured
         }
 
-        let matches = ruleEngine.matchRules(configuration: config, screenCount: screenSession.screenCount)
-        return .applied(moveCount: applyResolvedRules(matches, configuration: config))
+        return .applied(moveCount: applyResolvedRules(configuration: config))
     }
 
     /// Applies rules after a restore. Rule apps are left out of the snapshot restore, so they
@@ -107,8 +156,7 @@ final class RuleApplyService {
             return nil
         }
 
-        let matches = ruleEngine.matchRules(configuration: config, screenCount: screenSession.screenCount)
-        return applyResolvedRules(matches, configuration: config, retryAttempt: 0, generation: workGeneration)
+        return applyResolvedRules(configuration: config, retryAttempt: 0)
     }
 
     @discardableResult
@@ -123,45 +171,30 @@ final class RuleApplyService {
             return
         }
 
-        guard let match = ruleEngine.matchRule(
-            for: bundleId,
-            appName: appName,
-            configuration: config,
-            screenCount: screenSession.screenCount
-        ) else {
+        guard let matchedBundleId = bundleId,
+              destinations(config).index(bundleId: matchedBundleId, name: appName) != nil else {
             completion(nil)
             return
         }
 
-        guard screenSession.screenDetector.screenInfo(
-            forAlias: match.targetScreenAlias,
-            configuration: config
-        ) != nil, let matchedBundleId = match.matchedBundleId else {
-            completion(nil)
-            return
-        }
-
-        let generation = workGeneration
+        let generation = launchGeneration
         waitForWindows(
             bundleId: matchedBundleId,
             generation: generation,
             action: { [weak self] windows in
                 guard let self else { return }
-                guard generation == self.workGeneration else { completion(nil); return }
                 let currentConfig = self.configManager.configuration
-                guard let currentMatch = self.ruleEngine.matchRule(for: matchedBundleId, appName: appName,
-                    configuration: currentConfig, screenCount: self.screenSession.screenCount),
-                      let currentTarget = self.screenSession.screenDetector.screenInfo(
-                        forAlias: currentMatch.targetScreenAlias, configuration: currentConfig) else {
+                let targets = self.destinations(currentConfig)
+                guard generation == self.launchGeneration,
+                      let index = targets.index(bundleId: matchedBundleId, name: appName),
+                      let screen = targets.rules[index].screen else {
                     completion(nil)
                     return
                 }
-
-                _ = self.applyWindows(windows.filter(WindowFilter(configuration: currentConfig).allows(window:)),
-                                      to: currentTarget, configuration: currentConfig)
-
-                Log.rule.info("Launch rule: \(appName ?? "unknown") -> \(currentMatch.targetScreenAlias)")
-                completion(AppLaunchResult(appName: appName ?? "app", targetScreenAlias: currentMatch.targetScreenAlias))
+                let moves = self.applyWindows(windows, to: screen, configuration: currentConfig, recordMove: false)
+                completion(AppLaunchResult(appName: appName ?? "app",
+                                           targetScreenAlias: targets.rules[index].match.targetScreenAlias,
+                                           moveCount: moves))
             },
             onTimeout: {
                 completion(nil)
@@ -174,14 +207,17 @@ final class RuleApplyService {
                                 attempt: Int = 1,
                                 action: @escaping ([WindowManager.WindowInfo]) -> Void,
                                 onTimeout: (() -> Void)? = nil) {
-        guard generation == workGeneration else { onTimeout?(); return }
+        guard generation == launchGeneration else { onTimeout?(); return }
         let windows = windowManager.getWindows(bundleId: bundleId,
             filter: WindowFilter(configuration: configManager.configuration))
         if !windows.isEmpty {
             action(windows)
         } else if attempt < Constants.Timing.appLaunchPollMaxAttempts {
-            schedule(after: Constants.Timing.appLaunchPollInterval, generation: generation) { [weak self] in
-                self?.waitForWindows(
+            pendingLaunches += 1
+            scheduleAfter(Constants.Timing.appLaunchPollInterval) { [weak self] in
+                guard let self, self.launchGeneration == generation else { onTimeout?(); return }
+                self.pendingLaunches -= 1
+                self.waitForWindows(
                     bundleId: bundleId,
                     generation: generation,
                     attempt: attempt + 1,
@@ -198,64 +234,48 @@ final class RuleApplyService {
     }
 
     /// - Parameter retryAttempt: nil disables retries (manual "apply rules").
-    private func applyResolvedRules(_ matches: [RuleEngine.RuleMatch], configuration: Configuration,
-                                    retryAttempt: Int? = nil, generation: UInt64? = nil) -> Int {
-        let windows = windowManager.getAllWindows(filter: WindowFilter(configuration: configuration))
-        // Match all windows of an app together so each saved window is used once.
-        let windowsByBundle = Dictionary(grouping: windows, by: { $0.bundleId ?? "pid:\($0.pid)" })
+    private func applyResolvedRules(configuration: Configuration, retryAttempt: Int? = nil,
+                                    pending: Set<String>? = nil) -> Int {
+        let targets = destinations(configuration)
+        let filter = WindowFilter(configuration: configuration)
+        let windows = pending.map { windowManager.getWindows(bundleIds: $0, filter: filter) }
+            ?? windowManager.getAllWindows(filter: filter)
+        let groups = Dictionary(grouping: windows, by: { $0.bundleId ?? "pid:\($0.pid)" })
         var applied = 0
-        var servedRules = Set<Int>()
-
-        for appWindows in windowsByBundle.values {
-            guard let win = appWindows.first else { continue }
-            guard let matchIndex = matches.firstIndex(where: {
-                $0.rule.app.matches(bundleId: win.bundleId, appName: win.appName)
-            }) else {
-                continue
-            }
-            servedRules.insert(matchIndex)
-
-            guard let targetScreen = screenSession.screenDetector.screenInfo(
-                forAlias: matches[matchIndex].targetScreenAlias,
-                configuration: configuration
-            ) else {
-                continue
-            }
-
-            applied += applyWindows(appWindows, to: targetScreen, configuration: configuration)
+        for appWindows in groups.values {
+            guard let win = appWindows.first,
+                  let index = targets.index(bundleId: win.bundleId, name: win.appName),
+                  let screen = targets.rules[index].screen else { continue }
+            applied += applyWindows(appWindows, to: screen, configuration: configuration)
         }
 
-        if let retryAttempt, let generation {
-            scheduleRuleRetry(for: matches.enumerated().filter { !servedRules.contains($0.offset) }.map(\.element),
-                              configuration: configuration, attempt: retryAttempt, generation: generation)
+        onRuleBatch?(applied)
+
+        // One matcher can serve many apps, and one app can match several rules.
+        // Only retry invisible apps. Re-resolve their destinations against live settings.
+        guard let attempt = retryAttempt, attempt < Constants.Timing.snapshotMaxRetries else { return applied }
+        let waiting = Set(runningApps().compactMap { app -> String? in
+            guard let id = app.bundleId, pending?.contains(id) ?? true, groups[id] == nil,
+                  targets.index(bundleId: id, name: app.name) != nil else { return nil }
+            return id
+        })
+        guard !waiting.isEmpty else { return applied }
+
+        let generation = retryGeneration
+        pendingRetries += 1
+        let delay = Constants.Timing.snapshotRetryBaseDelay * pow(2, Double(attempt))
+        scheduleAfter(delay) { [weak self] in
+            guard let self, generation == self.retryGeneration else { return }
+            self.pendingRetries -= 1
+            let current = self.configManager.configuration
+            guard !current.effectiveRules.isEmpty else { return }
+            _ = self.applyResolvedRules(configuration: current, retryAttempt: attempt + 1, pending: waiting)
         }
         return applied
     }
 
-    private func scheduleRuleRetry(for unserved: [RuleEngine.RuleMatch], configuration: Configuration,
-                                   attempt: Int, generation: UInt64) {
-        guard generation == workGeneration, attempt < Constants.Timing.snapshotMaxRetries else { return }
-        let running = runningApps()
-        let waiting = unserved.filter { match in
-            screenSession.screenDetector.screenInfo(forAlias: match.targetScreenAlias, configuration: configuration) != nil
-                && running.contains { match.rule.app.matches(bundleId: $0.bundleId, appName: $0.name) }
-        }
-        guard !waiting.isEmpty else { return }
-
-        Log.rule.info("Rule apps still without windows: \(waiting.count); retry \(attempt + 1)")
-        let delay = Constants.Timing.snapshotRetryBaseDelay * pow(2, Double(attempt))
-        schedule(after: delay, generation: generation) { [weak self] in
-            guard let self, generation == self.workGeneration else { return }
-            let applied = self.applyResolvedRules(waiting, configuration: self.configManager.configuration,
-                                                  retryAttempt: attempt + 1, generation: generation)
-            if applied > 0 {
-                Log.rule.info("Applied \(applied) rule moves on retry \(attempt + 1)")
-            }
-        }
-    }
-
     private func applyWindows(_ windows: [WindowManager.WindowInfo], to targetScreen: ScreenInfo,
-                              configuration: Configuration) -> Int {
+                              configuration: Configuration, recordMove: Bool = true) -> Int {
         let screens = screenSession.currentScreens
         let windowFilter = WindowFilter(configuration: configuration)
         let profileKey = screenSession.currentProfileKey
@@ -293,6 +313,7 @@ final class RuleApplyService {
                     verified.append(.init(window: win.axWindow, saved: saved))
                     continue
                 }
+                if recordMove { onMove?(win.axWindow, win.frame, target) }
                 windowManager.moveWindow(win.axWindow, toFrame: target)
                 // A request is not proof that AX honored the move. The next capture
                 // confirms the target or records where the window actually settled.
@@ -315,6 +336,9 @@ final class RuleApplyService {
             if isOnTarget { continue }
 
             windowManager.moveWindowToScreen(win.axWindow, currentFrame: win.frame, targetScreen: targetScreen)
+            if recordMove, let onMove, let actual = windowManager.frame(of: win.axWindow) {
+                onMove(win.axWindow, win.frame, actual)
+            }
             applied += 1
         }
 

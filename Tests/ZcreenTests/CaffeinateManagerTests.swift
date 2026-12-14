@@ -16,6 +16,14 @@ final class CaffeinateManagerTests: XCTestCase {
         }
     }
 
+    func testStartFailureIsVisibleAndDoesNotLeaveAnActiveTimer() {
+        let manager = CaffeinateManager(caffeinateExecutableURL: tempDir.appendingPathComponent("missing"))
+        manager.activate(minutes: 60)
+        XCTAssertNotNil(manager.failureMessage)
+        XCTAssertFalse(manager.isActive)
+        XCTAssertEqual(manager.remainingMinutes, 0)
+    }
+
     func testArgumentsIncludeOwnerPIDForTimedAndIndefiniteModes() {
         XCTAssertEqual(
             CaffeinateManager.arguments(minutes: 60, ownerPID: 4242),

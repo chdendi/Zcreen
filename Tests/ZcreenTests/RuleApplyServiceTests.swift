@@ -180,7 +180,7 @@ final class RuleApplyServiceTests: XCTestCase {
             for: fixture.portrait, screens: fixture.screens
         )).contains(frame))
         XCTAssertTrue(fixture.manager.fallbackMoves.isEmpty)
-        XCTAssertEqual(orchestrator.lastAction, "Restoring layout for Desk")
+        XCTAssertEqual(orchestrator.lastAction, "Layout: 0 confirmed · 0 unconfirmed · 0 unmatched · Rule moves requested: 1")
     }
 
     func testFailedRuleRestoreKeepsSavedPositionUntilWindowIsMoved() throws {
@@ -401,5 +401,155 @@ private final class RuleTestWindowManager: WindowManager {
 
     override func moveWindowToScreen(_ window: AXUIElement, currentFrame: CGRect, targetScreen: ScreenInfo) {
         fallbackMoves.append((window, targetScreen))
+    }
+}
+
+extension RuleApplyServiceTests {
+    private func competingRules(_ f: Fixture) {
+        f.config.setStateForTesting(
+            configuration: Configuration(
+                version: 1,
+                screens: [
+                    .init(alias: "portrait", nameContains: "U2723QE"),
+                    .init(alias: "internal", nameContains: "Built-in"),
+                ],
+                rules: [
+                    .init(
+                        app: .init(bundleId: bundleId, nameContains: nil), targetScreen: "portrait",
+                        profileOverrides: nil),
+                    .init(
+                        app: .init(bundleId: nil, nameContains: "Ghost"), targetScreen: "internal",
+                        profileOverrides: nil),
+                ], profiles: nil, windowFilter: nil))
+    }
+
+    func testRulePriorityOnRetry() {
+        var work: [() -> Void] = []
+        let f = makeFixture(
+            scheduleAfter: { _, block in work.append(block) },
+            runningApps: { [.init(bundleId: self.bundleId, name: "Ghostty")] })
+        competingRules(f)
+        f.manager.windows = [runningWindow()]
+        _ = f.service.applyRulesIfAvailable()
+        XCTAssertEqual(f.manager.fallbackMoves.map { $0.targetScreen.name }, ["DELL U2723QE"])
+        work.first?()
+        XCTAssertEqual(
+            f.manager.fallbackMoves.map { $0.targetScreen.name }, ["DELL U2723QE"],
+            "Lower-priority rule should not move the same window")
+    }
+
+    func testDeletedRuleOnRetry() {
+        var work: [() -> Void] = []
+        let f = makeFixture(
+            scheduleAfter: { _, block in work.append(block) },
+            runningApps: { [.init(bundleId: self.bundleId, name: "Ghostty")] })
+        _ = f.service.applyRulesIfAvailable()
+        let c = f.config.configuration
+        f.config.setStateForTesting(
+            configuration: Configuration(
+                version: 1, screens: c.screens, rules: [], profiles: nil, windowFilter: nil))
+        f.manager.windows = [runningWindow()]
+        work.first?()
+        XCTAssertTrue(f.manager.fallbackMoves.isEmpty, "Removed rule must not be applied")
+    }
+
+    func testOneRuleTwoApps() {
+        var work: [() -> Void] = []
+        let f = makeFixture(
+            scheduleAfter: { _, block in work.append(block) },
+            runningApps: {
+                [
+                    .init(bundleId: self.bundleId, name: "Ghostty"),
+                    .init(bundleId: "com.test.second", name: "Ghostty Canary"),
+                ]
+            })
+        let c = f.config.configuration
+        f.config.setStateForTesting(
+            configuration: Configuration(
+                version: 1, screens: c.screens,
+                rules: [
+                    .init(
+                        app: .init(bundleId: nil, nameContains: "Ghost"), targetScreen: "portrait",
+                        profileOverrides: nil)
+                ], profiles: nil, windowFilter: nil))
+        f.manager.windows = [runningWindow()]
+        _ = f.service.applyRulesIfAvailable()
+        let w = runningWindow(pid: 123)
+        f.manager.windows.append(
+            .init(
+                pid: w.pid, bundleId: "com.test.second", appName: "Ghostty Canary", title: w.title,
+                role: w.role, subrole: w.subrole, isMinimized: false, frame: w.frame, axWindow: w.axWindow))
+        for block in work { block() }
+        XCTAssertEqual(
+            f.manager.fallbackMoves.count, 2, "A matching app appearing late needs its own retry")
+    }
+
+    func testCreatingConfigDoesNotExcludeFinder() throws {
+        let f = makeFixture()
+        let service = SnapshotService(
+            screenSession: ScreenSessionService(screenDetector: f.detector), configManager: f.config,
+            windowManager: f.manager, snapshotStore: f.store)
+        f.config.setStateForTesting(configuration: .empty)
+        let w = runningWindow()
+        f.manager.windows = [
+            .init(
+                pid: w.pid, bundleId: "com.apple.finder", appName: "Finder", title: "Folder", role: w.role,
+                subrole: w.subrole, isMinimized: false, frame: w.frame, axWindow: w.axWindow)
+        ]
+        _ = service.saveCurrentLayout(trigger: .periodic, force: false)
+        XCTAssertEqual(f.store.load(profileKey: "desk")?.windows.count, 1)
+        f.config.createExampleConfig()
+        _ = service.saveCurrentLayout(trigger: .periodic, force: false)
+        XCTAssertEqual(
+            f.store.load(profileKey: "desk")?.windows.count, 1,
+            "Opening settings alone must preserve Finder")
+    }
+
+    func testRestoreWhileChanging() {
+        let f = makeFixture()
+        let o = makeOrchestrator(f)
+        o.handleScreenWillChange()
+        f.manager.windows = [runningWindow()]
+        o.restoreCurrentLayout()
+        XCTAssertTrue(f.manager.fallbackMoves.isEmpty, "Manual restore should wait for stable displays")
+    }
+
+    func testManualRestoreWithoutSnapshot() {
+        let f = makeFixture()
+        let o = makeOrchestrator(f)
+        f.manager.windows = [runningWindow()]
+        o.restoreCurrentLayout()
+        XCTAssertTrue(f.manager.fallbackMoves.isEmpty)
+        XCTAssertTrue(o.lastAction.hasPrefix("No saved layout"))
+    }
+}
+
+extension RuleApplyServiceTests {
+    func testPreviewAndLaunchChooseTheFirstConnectedTarget() {
+        let f = makeFixture(runningApps: { [.init(bundleId: self.bundleId, name: "Ghostty")] })
+        competingRules(f)
+        XCTAssertEqual(f.service.preview().map(\.apps), [["Ghostty"], []])
+        let builtIn = f.screens.filter(\.isBuiltIn)
+        f.detector.setStateForTesting(screens: builtIn)
+        let preview = f.service.preview()
+        XCTAssertNil(preview[0].screenName)
+        XCTAssertEqual(preview.map(\.apps), [[], ["Ghostty"]])
+        XCTAssertTrue(f.manager.moves.isEmpty && f.manager.fallbackMoves.isEmpty)
+        f.manager.windows = [runningWindow()]
+        var alias: String?
+        f.service.handleAppLaunch(bundleId: bundleId, appName: "Ghostty") { alias = $0?.targetScreenAlias }
+        XCTAssertEqual(alias, "internal")
+    }
+
+    func testExcludedAppCannotBlockAutoSaveWithAnUnnecessaryRetry() {
+        let f = makeFixture(runningApps: { [.init(bundleId: self.bundleId, name: "Ghostty")] })
+        let config = f.config.configuration
+        let filter = WindowFilterConfig(excludedApps: [.init(bundleId: bundleId, nameContains: nil)],
+            excludedRoles: nil, excludedSubroles: nil, minWidth: nil, minHeight: nil, excludeMinimized: true)
+        f.config.setStateForTesting(configuration: Configuration(version: 1, screens: config.screens,
+            rules: config.rules, profiles: config.profiles, windowFilter: filter))
+        XCTAssertEqual(f.service.applyRulesIfAvailable(), 0)
+        XCTAssertTrue(f.service.preview().allSatisfy { $0.apps.isEmpty })
+        XCTAssertFalse(f.service.hasPendingWork)
     }
 }

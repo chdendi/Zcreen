@@ -3,6 +3,9 @@ import SwiftUI
 struct QuickActionsSection: View {
     @ObservedObject var orchestrator: Orchestrator
 
+    @State private var showingHistory = false
+    @State private var showingRules = false
+
     var body: some View {
         VStack(spacing: 0) {
             MenuBarHelpers.sectionDivider
@@ -24,8 +27,30 @@ struct QuickActionsSection: View {
                     }
                 }
 
-                actionButton(title: "Restore Previous Layout", icon: "clock.arrow.circlepath") {
-                    orchestrator.restorePreviousLayout()
+                HStack(spacing: 8) {
+                    actionButton(title: "Previous", icon: "clock.arrow.circlepath") {
+                        orchestrator.restorePreviousLayout()
+                    }
+                    .help("Restore the previous layout")
+                    actionButton(title: "History", icon: "clock") { showingHistory = true }
+                        .popover(isPresented: $showingHistory) {
+                            LayoutHistoryView(orchestrator: orchestrator)
+                        }
+                }
+                if orchestrator.canUndo || orchestrator.canRetry {
+                    HStack(spacing: 8) {
+                        if orchestrator.canUndo {
+                            actionButton(title: "Undo", icon: "arrow.uturn.backward") {
+                                orchestrator.undoLastAction()
+                            }
+                            .help("Undo the last layout change, skipping windows you moved afterwards")
+                        }
+                        if orchestrator.canRetry {
+                            actionButton(title: "Retry Unconfirmed", icon: "arrow.clockwise") {
+                                orchestrator.retryUnconfirmedWindows()
+                            }
+                        }
+                    }
                 }
 
                 HStack(spacing: 8) {
@@ -43,13 +68,56 @@ struct QuickActionsSection: View {
                         orchestrator.configManager.openSnapshotsDirectory()
                     }
                 }
-                actionButton(title: "Feedback", icon: "bubble.left.and.bubble.right") {
-                    FeedbackController.shared.present()
+                HStack(spacing: 8) {
+                    if !orchestrator.configManager.configuration.effectiveRules.isEmpty {
+                        actionButton(title: "Rules…", icon: "list.bullet") { showingRules = true }
+                            .popover(isPresented: $showingRules) { rulePreview }
+                    }
+                    actionButton(title: "Feedback", icon: "bubble.left.and.bubble.right") {
+                        FeedbackController.shared.present()
+                    }
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
         }
+    }
+
+    private var rulePreview: some View {
+        let rules = orchestrator.rulePreview()
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("App Rules").font(.headline)
+            Text("The first matching rule with a connected screen wins. Window filters apply when moving.")
+                .font(.caption).foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(rules.indices, id: \.self) { index in
+                        let rule = rules[index]
+                        Divider()
+                        Text("\(index + 1). \(rule.matcher) → \(rule.target)").font(.callout.weight(.medium))
+                        if let screen = rule.screenName {
+                            Text(screen).font(.caption)
+                            Text(rule.apps.isEmpty ? "No assigned running apps" : rule.apps.joined(separator: ", "))
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text("Display offline").font(.caption).foregroundStyle(.orange)
+                        }
+                    }
+                }
+            }
+            .frame(height: min(300, CGFloat(rules.count) * 82))
+            HStack {
+                Button("Cancel") { showingRules = false }
+                Spacer()
+                Button("Apply Rules") {
+                    showingRules = false
+                    orchestrator.applyAllRules()
+                }
+                .disabled(!rules.contains { !$0.apps.isEmpty })
+            }
+        }
+        .padding(14)
+        .frame(width: 310)
     }
 
     private func actionButton(title: String, icon: String, action: @escaping () -> Void) -> some View {

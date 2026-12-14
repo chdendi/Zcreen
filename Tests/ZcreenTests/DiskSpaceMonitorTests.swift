@@ -46,6 +46,9 @@ private final class DiskSpaceSource: @unchecked Sendable {
         lock.unlock()
     }
 
+    func waitForFirstReadToStart() -> DispatchTimeoutResult { firstStarted.wait(timeout: .now() + 2) }
+    func waitForFirstReadToFinish() -> DispatchTimeoutResult { firstFinished.wait(timeout: .now() + 2) }
+
     func read() -> DiskSpaceSnapshot? {
         lock.lock()
         let value = value
@@ -102,14 +105,14 @@ final class DiskSpaceMonitorTests: XCTestCase {
         defer { source.releaseFirst.signal() }
         let monitor = DiskSpaceMonitor(startMonitoring: false, load: { source.read() })
         monitor.refresh()
-        let started = await Task.detached { source.firstStarted.wait(timeout: .now() + 2) }.value
+        let started = await Task.detached { source.waitForFirstReadToStart() }.value
         XCTAssertEqual(started, .success)
 
         source.set(enough)
         monitor.refresh()
         try await waitUntil { monitor.snapshot == enough }
         source.releaseFirst.signal()
-        let finished = await Task.detached { source.firstFinished.wait(timeout: .now() + 2) }.value
+        let finished = await Task.detached { source.waitForFirstReadToFinish() }.value
         XCTAssertEqual(finished, .success)
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(monitor.snapshot, enough)

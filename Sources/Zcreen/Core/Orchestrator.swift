@@ -47,6 +47,7 @@ final class Orchestrator: ObservableObject {
     private var lastLayoutCaptureAt: Date?
     /// Launch rules that arrived while displays were changing; replayed once they settle.
     private var deferredAppLaunches: [(bundleId: String?, appName: String?)] = []
+    private var positionedDuringDeferral: Set<AXUIElement> = []
 
     private lazy var wakeSettle = WakeSettleCoordinator(
         screenDetector: screenDetector,
@@ -169,7 +170,9 @@ final class Orchestrator: ObservableObject {
             self?.recordMove(move.window, from: move.before, to: move.after)
         }
         resolvedSnapBarController.onUserDrag = { [weak self] window in
-            guard let self, self.snapshotStore.isRestoreInFlight else { return }
+            guard let self else { return }
+            if !self.deferredAppLaunches.isEmpty { self.positionedDuringDeferral.insert(window) }
+            guard self.snapshotStore.isRestoreInFlight else { return }
             self.snapshotService.userDidSnap(window)
             if !self.snapshotStore.isRestoreInFlight, self.outcome == nil {
                 self.lastAction = "Kept your window position"
@@ -177,6 +180,7 @@ final class Orchestrator: ObservableObject {
         }
         resolvedSnapBarController.onUserSnap = { [weak self] window, before, after in
             guard let self else { return }
+            if !self.deferredAppLaunches.isEmpty { self.positionedDuringDeferral.insert(window) }
             self.ruleApplyService.cancelPendingWork()
             self.snapshotService.userDidSnap(window)
             self.resetAction(keepingUndo: true)
@@ -185,6 +189,7 @@ final class Orchestrator: ObservableObject {
         }
         resolvedMenuState.$autoApplyOnAppLaunch.dropFirst().filter { !$0 }.sink { [weak self] _ in
             self?.deferredAppLaunches.removeAll()
+            self?.positionedDuringDeferral.removeAll()
             self?.ruleApplyService.cancelLaunches()
         }.store(in: &cancellables)
         resolvedMenuState.$autoApplyOnScreenChange.dropFirst().filter { !$0 }.sink { [weak self] _ in
@@ -513,10 +518,12 @@ final class Orchestrator: ObservableObject {
     private func didSettle() {
         guard !deferredAppLaunches.isEmpty else { return }
         let launches = deferredAppLaunches
+        let positioned = positionedDuringDeferral
         deferredAppLaunches.removeAll()
+        positionedDuringDeferral.removeAll()
         Log.rule.info("Replaying \(launches.count) app launches deferred while displays were changing")
         for launch in launches {
-            handleAppLaunch(bundleId: launch.bundleId, appName: launch.appName)
+            handleAppLaunch(bundleId: launch.bundleId, appName: launch.appName, keeping: positioned)
         }
     }
 
@@ -533,7 +540,7 @@ final class Orchestrator: ObservableObject {
             .store(in: &cancellables)
     }
 
-    func handleAppLaunch(bundleId: String?, appName: String?) {
+    func handleAppLaunch(bundleId: String?, appName: String?, keeping positioned: Set<AXUIElement> = []) {
         guard menuState.autoApplyOnAppLaunch else { return }
         if powerMonitor.isSuspended || isScreenReconfiguring || wakeSettle.isActive {
             // Moving windows now would race the display change; apply the rule once it settles.
@@ -545,7 +552,7 @@ final class Orchestrator: ObservableObject {
         }
         guard ensureAccessibilityPermission(promptIfNeeded: false) else { return }
 
-        ruleApplyService.handleAppLaunch(bundleId: bundleId, appName: appName) { [weak self] result in
+        ruleApplyService.handleAppLaunch(bundleId: bundleId, appName: appName, keeping: positioned) { [weak self] result in
             guard let self, let result else { return }
 
             if !result.placements.isEmpty {

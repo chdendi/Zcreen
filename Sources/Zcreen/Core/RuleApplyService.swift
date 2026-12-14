@@ -172,7 +172,8 @@ final class RuleApplyService {
         applyRulesIfAvailable()
     }
 
-    func handleAppLaunch(bundleId: String?, appName: String?, completion: @escaping (AppLaunchResult?) -> Void) {
+    func handleAppLaunch(bundleId: String?, appName: String?, keeping positioned: Set<AXUIElement> = [],
+                         completion: @escaping (AppLaunchResult?) -> Void) {
         let config = configManager.configuration
         guard !config.effectiveRules.isEmpty else {
             completion(nil)
@@ -195,6 +196,7 @@ final class RuleApplyService {
                 let currentConfig = self.configManager.configuration
                 let targets = self.destinations(currentConfig)
                 guard generation == self.launchGeneration,
+                      windows.contains(where: { !positioned.contains($0.axWindow) }),
                       topology == self.screenSession.screenDetector.topologyFingerprint,
                       let index = targets.index(bundleId: matchedBundleId, name: appName),
                       let screen = targets.rules[index].screen else {
@@ -202,7 +204,8 @@ final class RuleApplyService {
                     return
                 }
                 var placements: [Move] = []
-                let moves = self.applyWindows(windows, to: screen, configuration: currentConfig) {
+                let moves = self.applyWindows(windows, to: screen, configuration: currentConfig,
+                                              keeping: positioned) {
                     placements.append($0)
                 }
                 completion(AppLaunchResult(appName: appName ?? "app",
@@ -292,7 +295,8 @@ final class RuleApplyService {
     }
 
     private func applyWindows(_ windows: [WindowManager.WindowInfo], to targetScreen: ScreenInfo,
-                              configuration: Configuration, recordMove: ((Move) -> Void)?) -> Int {
+                              configuration: Configuration, keeping positioned: Set<AXUIElement> = [],
+                              recordMove: ((Move) -> Void)?) -> Int {
         guard screenSession.screenDetector.liveGeometryMatchesScreens() else { return 0 }
         func record(_ win: WindowManager.WindowInfo, _ frame: CGRect?) {
             guard let frame, !win.frame.isClose(to: frame, tolerance: Constants.Restore.inPlaceTolerance) else { return }
@@ -329,6 +333,8 @@ final class RuleApplyService {
         let assignedSlots = Set(assignments.map(\.savedIndex))
         let unresolved = savedWindows.enumerated().filter { !assignedSlots.contains($0.offset) }.map(\.element)
         for (index, win) in windows.enumerated() {
+            // Match first so a manually placed window's saved slot cannot go to a sibling.
+            guard !positioned.contains(win.axWindow) else { continue }
             if let saved = savedByRunningIndex[index],
                let target = saved.resolvedFrame(on: targetScreen, using: screens) {
                 if win.frame.isClose(to: target, tolerance: Constants.Restore.inPlaceTolerance) {

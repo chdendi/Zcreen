@@ -262,6 +262,60 @@ final class OrchestratorTests: XCTestCase {
         XCTAssertEqual(store.saveCallCount, 1)
     }
 
+    func testDeferredLaunchKeepsUserPlacedWindowButStillMovesSibling() {
+        let detector = makeScreenDetector(screen: makeScreen(), profileKey: "main", profileLabel: "Main")
+        let config = ConfigManager(loadFromDisk: false, configDirectory: tempDirectory())
+        config.setStateForTesting(configuration: Configuration(version: 1,
+            screens: [ScreenAlias(alias: "main", nameContains: "Built-in")],
+            rules: [Rule(app: AppMatcher(bundleId: "com.test.app", nameContains: nil),
+                         targetScreen: "main", profileOverrides: nil)], profiles: nil, windowFilter: nil))
+        let manager = TestWindowManager()
+        let clock = TestClock()
+        let orchestrator = makeOrchestrator(screenDetector: detector, configManager: config,
+            windowManager: manager, snapshotStore: TestSnapshotStore(), now: { clock.now })
+        let frame = CGRect(x: 9000, y: 50, width: 600, height: 400)
+        let snapped = makeWindowInfo(bundleId: "com.test.app", title: "Placed", frame: frame)
+        let sibling = WindowManager.WindowInfo(pid: 1, bundleId: "com.test.app", appName: "Test App",
+            title: "Sibling", role: "AXWindow", subrole: "AXStandardWindow", isMinimized: false,
+            frame: frame, axWindow: AXUIElementCreateApplication(71_006))
+        manager.windowsByBundle["com.test.app"] = [snapped, sibling]
+        orchestrator.handleScreenWillChange()
+        orchestrator.handleAppLaunch(bundleId: "com.test.app", appName: "Test App")
+        orchestrator.snapBarController.onUserSnap?(snapped.axWindow, frame.offsetBy(dx: 50, dy: 0), frame)
+        clock.advance(by: Constants.Timing.reconfigWatchdogDelay + 1)
+        orchestrator.performPeriodicAutoSaveForTesting()
+        XCTAssertEqual(manager.screenMoves, [sibling.axWindow])
+
+        // The exemption expires with this queue, not with the lifetime of the window.
+        orchestrator.handleAppLaunch(bundleId: "com.test.app", appName: "Test App")
+        XCTAssertEqual(manager.screenMoves, [sibling.axWindow, snapped.axWindow, sibling.axWindow])
+    }
+
+    func testDeferredLaunchStillRespectsDragWhenWindowArrivesOnLaterPoll() {
+        let detector = makeScreenDetector(screen: makeScreen(), profileKey: "main", profileLabel: "Main")
+        let config = ConfigManager(loadFromDisk: false, configDirectory: tempDirectory())
+        config.setStateForTesting(configuration: Configuration(version: 1,
+            screens: [ScreenAlias(alias: "main", nameContains: "Built-in")],
+            rules: [Rule(app: AppMatcher(bundleId: "com.test.app", nameContains: nil),
+                         targetScreen: "main", profileOverrides: nil)], profiles: nil, windowFilter: nil))
+        let manager = TestWindowManager()
+        let clock = TestClock()
+        let scheduler = TestScheduler()
+        let orchestrator = makeOrchestrator(screenDetector: detector, configManager: config,
+            windowManager: manager, snapshotStore: TestSnapshotStore(), scheduler: scheduler, now: { clock.now })
+        let window = makeWindowInfo(bundleId: "com.test.app", title: "Dragged",
+            frame: CGRect(x: 9000, y: 50, width: 600, height: 400))
+        orchestrator.handleScreenWillChange()
+        orchestrator.handleAppLaunch(bundleId: "com.test.app", appName: "Test App")
+        orchestrator.snapBarController.onUserDrag?(window.axWindow)
+        clock.advance(by: Constants.Timing.reconfigWatchdogDelay + 1)
+        orchestrator.performPeriodicAutoSaveForTesting()
+        XCTAssertTrue(scheduler.delays.contains(Constants.Timing.appLaunchPollInterval))
+        manager.windowsByBundle["com.test.app"] = [window]
+        scheduler.runAll()
+        XCTAssertTrue(manager.screenMoves.isEmpty)
+    }
+
     func testMissingProfileSwitchAndLockCancelPendingRestore() {
         let detector = makeScreenDetector(screen: makeScreen(), profileKey: "main", profileLabel: "Main")
         let store = TestSnapshotStore()
@@ -1121,7 +1175,8 @@ private final class TestWindowManager: WindowManager {
     var liveFrame: CGRect?
     override func frame(of window: AXUIElement) -> CGRect? { liveFrame }
     override func isAvailableForUndo(_ window: AXUIElement) -> Bool { true }
-    private(set) var moveToScreenCallCount = 0
+    private(set) var screenMoves: [AXUIElement] = []
+    var moveToScreenCallCount: Int { screenMoves.count }
     private(set) var movedFrames: [CGRect] = []
 
     override func getWindowInventory() -> Inventory {
@@ -1137,7 +1192,7 @@ private final class TestWindowManager: WindowManager {
     }
 
     override func moveWindowToScreen(_ window: AXUIElement, currentFrame: CGRect, targetScreen: ScreenInfo) {
-        moveToScreenCallCount += 1
+        screenMoves.append(window)
     }
 
     override func moveWindow(_ window: AXUIElement, toFrame frame: CGRect, constrainedTo bounds: CGRect? = nil) {

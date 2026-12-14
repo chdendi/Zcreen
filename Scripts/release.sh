@@ -103,7 +103,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ -z "${VERSION}" ]]; then
+if [[ ! "${VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+    echo "A stable version must be three numeric components, e.g. 1.2.5." >&2
     usage >&2
     exit 1
 fi

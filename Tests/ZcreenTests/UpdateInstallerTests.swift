@@ -38,7 +38,7 @@ final class UpdateInstallerTests: XCTestCase {
             XCTAssertEqual(original, current)
             validated.append(candidate)
         }
-        let prepared = try installer.prepare(newApp: new, currentApp: current)
+        let prepared = try installer.prepare(newApp: new, currentApp: current, expectedVersion: "1.1.0")
         XCTAssertEqual(validated, [new, prepared.replacement])
         XCTAssertEqual(try readApp(current), "old")
         XCTAssertEqual(try readApp(prepared.replacement), "new")
@@ -55,7 +55,7 @@ final class UpdateInstallerTests: XCTestCase {
             calls += 1
             if calls == 2 { throw UpdateInstaller.InstallerError.invalidSignature }
         }
-        XCTAssertThrowsError(try installer.prepare(newApp: new, currentApp: current))
+        XCTAssertThrowsError(try installer.prepare(newApp: new, currentApp: current, expectedVersion: "1.1.0"))
         XCTAssertEqual(try readApp(current), "old")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted(), ["Current.app", "New.app"])
     }
@@ -65,7 +65,7 @@ final class UpdateInstallerTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let current = try makeApp(root, "Current.app", contents: "old")
         let new = try makeApp(root, "New.app", contents: "new")
-        XCTAssertThrowsError(try UpdateInstaller().prepare(newApp: new, currentApp: current))
+        XCTAssertThrowsError(try UpdateInstaller().prepare(newApp: new, currentApp: current, expectedVersion: "1.1.0"))
         XCTAssertEqual(try readApp(current), "old")
     }
 
@@ -75,8 +75,8 @@ final class UpdateInstallerTests: XCTestCase {
         let current = try makeApp(root, "Current.app", contents: "old")
         let new = try makeApp(root, "New.app", contents: "new")
         let oldBackup = try makeBackup(in: root)
-        let prepared = try UpdateInstaller(validate: { _, _ in }).prepare(newApp: new, currentApp: current)
-        XCTAssertNotEqual(try runHelper(root: root, current: current, prepared: prepared, opener: "/usr/bin/false"), 0)
+        let prepared = try UpdateInstaller(validate: { _, _ in }).prepare(newApp: new, currentApp: current, expectedVersion: "1.1.0")
+        XCTAssertEqual(install(prepared, launch: .failed), .restored)
         XCTAssertEqual(try readApp(current), "old")
         XCTAssertFalse(FileManager.default.fileExists(atPath: prepared.backup.path))
         XCTAssertEqual(try readApp(oldBackup.appendingPathComponent("Previous.app")), "older")
@@ -87,8 +87,8 @@ final class UpdateInstallerTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let current = try makeApp(root, "Current ' $() app.app", contents: "old")
         let new = try makeApp(root, "New.app", contents: "new")
-        let prepared = try UpdateInstaller(validate: { _, _ in }).prepare(newApp: new, currentApp: current)
-        XCTAssertEqual(try runHelper(root: root, current: current, prepared: prepared, opener: "/usr/bin/true"), 0)
+        let prepared = try UpdateInstaller(validate: { _, _ in }).prepare(newApp: new, currentApp: current, expectedVersion: "1.1.0")
+        XCTAssertEqual(install(prepared, launch: .confirmed), .completed)
         XCTAssertEqual(try readApp(current), "new")
         XCTAssertEqual(try readApp(prepared.backup), "old")
     }
@@ -107,8 +107,8 @@ final class UpdateInstallerTests: XCTestCase {
         let unrelated = try makeBackup(in: root, name: ".ZcreenUpdate-not-managed")
         try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: unrelated)
 
-        let prepared = try UpdateInstaller(validate: { _, _ in }).prepare(newApp: new, currentApp: current)
-        XCTAssertEqual(try runHelper(root: root, current: current, prepared: prepared, opener: "/usr/bin/true"), 0)
+        let prepared = try UpdateInstaller(validate: { _, _ in }).prepare(newApp: new, currentApp: current, expectedVersion: "1.1.0")
+        XCTAssertEqual(install(prepared, launch: .confirmed), .completed)
 
         XCTAssertEqual(try readApp(current), "new")
         XCTAssertEqual(try readApp(prepared.backup), "old")
@@ -138,7 +138,10 @@ final class UpdateInstallerTests: XCTestCase {
         let url = root.appendingPathComponent(name)
         let bundleContents = url.appendingPathComponent("Contents")
         try FileManager.default.createDirectory(at: bundleContents, withIntermediateDirectories: true)
-        let plist = try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": bundleID],
+        let plist = try PropertyListSerialization.data(fromPropertyList: [
+            "CFBundleIdentifier": bundleID,
+            "CFBundleShortVersionString": contents == "new" ? "1.1.0" : "1.0.0"
+        ],
                                                       format: .xml, options: 0)
         try plist.write(to: bundleContents.appendingPathComponent("Info.plist"))
         try Data(contents.utf8).write(to: url.appendingPathComponent("payload"))
@@ -149,14 +152,19 @@ final class UpdateInstallerTests: XCTestCase {
         try String(contentsOf: url.appendingPathComponent("payload"), encoding: .utf8)
     }
 
-    private func runHelper(root: URL, current: URL, prepared: UpdateInstaller.PreparedUpdate, opener: String) throws -> Int32 {
-        let downloads = root.appendingPathComponent("Downloads")
-        try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
-        let script = downloads.appendingPathComponent("update.sh")
-        try UpdateInstaller.replacementScript.write(to: script, atomically: true, encoding: .utf8)
-        // An impossible macOS PID prevents the helper from waiting on any real process.
-        return try run("/bin/bash", arguments: [script.path, "2147483647", current.path, prepared.replacement.path,
-                       prepared.backup.path, downloads.path, downloads.appendingPathComponent("ready").path, opener])
+    private func install(_ update: UpdateInstaller.PreparedUpdate,
+                         launch: UpdateInstaller.LaunchResult) -> UpdateInstaller.InstallResult {
+        var reopened = 0
+        let result = UpdateInstaller(validate: { _, _ in }).install(update, waitForExit: { true }, reopenOriginal: {
+            XCTAssertEqual(try? self.readApp(update.current), "old")
+            reopened += 1
+        }) { staged in
+            XCTAssertEqual(try? self.readApp(staged.current), "new")
+            XCTAssertEqual(try? self.readApp(staged.replacement), "old")
+            return launch
+        }
+        XCTAssertEqual(reopened, launch == .failed ? 1 : 0)
+        return result
     }
 
     private func run(_ executable: String, arguments: [String]) throws -> Int32 {
@@ -168,5 +176,186 @@ final class UpdateInstallerTests: XCTestCase {
         try process.run()
         process.waitUntilExit()
         return process.terminationStatus
+    }
+}
+
+extension UpdateInstallerTests {
+    func testPreparationRejectsWrongReleaseAndNonIncreasingVersions() throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let current = try makeApp(root, "Current.app", contents: "old")
+        let new = try makeApp(root, "New.app", contents: "new")
+        let installer = UpdateInstaller(validate: { _, _ in })
+        for (original, candidate, version) in [(current, new, "1.2.0"), (current, current, "1.0.0"),
+                                                (new, current, "1.0.0"), (current, new, "1.1.0-beta")] {
+            XCTAssertThrowsError(try installer.prepare(newApp: candidate, currentApp: original, expectedVersion: version)) {
+                XCTAssertEqual($0 as? UpdateInstaller.InstallerError, .invalidVersion)
+            }
+        }
+        XCTAssertEqual(try readApp(current), "old")
+    }
+
+    func testExitTimeoutCleansOnlyThisTransaction() throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let current = try makeApp(root, "Current.app", contents: "old")
+        let new = try makeApp(root, "New.app", contents: "new")
+        let existing = try makeBackup(in: root)
+        let installer = UpdateInstaller(validate: { _, _ in })
+        let update = try installer.prepare(newApp: new, currentApp: current, expectedVersion: "1.1.0")
+        let result = installer.install(update, waitForExit: { false }, reopenOriginal: {
+            XCTFail("The old process is still running")
+        }) { _ in
+            XCTFail("Should not launch while the old process is running")
+            return .failed
+        }
+        XCTAssertEqual(result, .cancelled)
+        XCTAssertEqual(try readApp(current), "old")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: update.stagingDirectory.path))
+        XCTAssertEqual(try readApp(existing.appendingPathComponent("Previous.app")), "older")
+    }
+
+    func testUnconfirmedLiveChildKeepsBothAppsAndRecoveryMarker() throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let current = try makeApp(root, "Current.app", contents: "old")
+        let new = try makeApp(root, "New.app", contents: "new")
+        let installer = UpdateInstaller(validate: { _, _ in })
+        let update = try installer.prepare(newApp: new, currentApp: current, expectedVersion: "1.1.0")
+        XCTAssertEqual(install(update, launch: .stillRunning), .needsRecovery)
+        XCTAssertEqual(try readApp(current), "new")
+        XCTAssertEqual(try readApp(update.replacement), "old")
+        XCTAssertEqual(try String(contentsOf: update.phase, encoding: .utf8), "launching 1.1.0")
+    }
+
+    func testChangedCandidateAfterParentExitIsNeverInstalled() throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let current = try makeApp(root, "Current.app", contents: "old")
+        let new = try makeApp(root, "New.app", contents: "new")
+        let installer = UpdateInstaller(validate: { _, _ in })
+        let update = try installer.prepare(newApp: new, currentApp: current, expectedVersion: "1.1.0")
+        var reopened = 0
+        let result = installer.install(update, waitForExit: {
+            try? FileManager.default.removeItem(at: update.replacement)
+            return true
+        }, reopenOriginal: {
+            reopened += 1
+            XCTAssertEqual(try? self.readApp(current), "old")
+        }) { _ in
+            XCTFail("Should not launch a missing app")
+            return .failed
+        }
+        XCTAssertEqual(result, .unchanged)
+        XCTAssertEqual(reopened, 1)
+        XCTAssertEqual(try readApp(current), "old")
+    }
+}
+
+extension UpdateInstallerTests {
+    func testReceiptMustMatchBothLiveChildAndVersion() throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let update = UpdateInstaller.PreparedUpdate(current: root.appendingPathComponent("Current.app"),
+                                                    id: UUID(), version: "1.1.0")
+        try FileManager.default.createDirectory(at: update.stagingDirectory, withIntermediateDirectories: false)
+        var alive = true
+        var stopped = 0
+        func monitor() -> UpdateInstaller.LaunchResult {
+            UpdateInstaller.monitorLaunch(update, pid: 42, running: { alive }, terminate: {
+                stopped += 1
+                alive = false
+            }, timeout: 0, exitTimeout: 0)
+        }
+        XCTAssertEqual(monitor(), .failed)
+        for badReceipt in ["42 1.0.0", "43 1.1.0"] {
+            alive = true
+            try badReceipt.write(to: update.receipt, atomically: true, encoding: .utf8)
+            XCTAssertEqual(monitor(), .failed)
+        }
+        try "42 1.1.0".write(to: update.receipt, atomically: true, encoding: .utf8)
+        XCTAssertEqual(monitor(), .failed)
+        alive = true
+        XCTAssertEqual(monitor(), .confirmed)
+        XCTAssertEqual(stopped, 3)
+    }
+}
+
+extension UpdateInstallerTests {
+    func testFailureToWriteExchangeMarkerReopensVerifiedOriginal() throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let current = try makeApp(root, "Current.app", contents: "old")
+        let new = try makeApp(root, "New.app", contents: "new")
+        var verified = false
+        let installer = UpdateInstaller(validate: { candidate, original in
+            if candidate == current && original == current { verified = true }
+        })
+        let update = try installer.prepare(newApp: new, currentApp: current, expectedVersion: "1.1.0")
+        var reopened = 0
+        let result = installer.install(update, waitForExit: {
+            try? FileManager.default.removeItem(at: update.phase)
+            try? FileManager.default.createDirectory(at: update.phase, withIntermediateDirectories: false)
+            return true
+        }, reopenOriginal: {
+            XCTAssertTrue(verified)
+            reopened += 1
+        }) { _ in
+            XCTFail("Cannot swap without a valid marker")
+            return .failed
+        }
+        XCTAssertEqual(result, .unchanged)
+        XCTAssertEqual(reopened, 1)
+        XCTAssertEqual(try readApp(current), "old")
+    }
+
+    func testParentExitWithChangedOriginalIdentityOrVersionPreservesBothApps() throws {
+        for key in ["CFBundleIdentifier", "CFBundleShortVersionString"] {
+            let root = try makeDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let current = try makeApp(root, "Current.app", contents: "old")
+            let new = try makeApp(root, "New.app", contents: "new")
+            let installer = UpdateInstaller(validate: { _, _ in })
+            let update = try installer.prepare(newApp: new, currentApp: current, expectedVersion: "1.1.0")
+            var plist = ["CFBundleIdentifier": "com.zcreen.app", "CFBundleShortVersionString": "1.0.0"]
+            plist[key] = key == "CFBundleIdentifier" ? "com.example.different" : "1.0.1"
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            let result = installer.install(update, waitForExit: {
+                try? data.write(to: current.appendingPathComponent("Contents/Info.plist"))
+                return true
+            }, reopenOriginal: {
+                XCTFail("Do not launch a different app at the old path")
+            }) { _ in
+                XCTFail("Do not replace a changed app")
+                return .failed
+            }
+            XCTAssertEqual(result, .needsRecovery)
+            XCTAssertEqual(try readApp(current), "old")
+            XCTAssertEqual(try readApp(update.replacement), "new")
+        }
+    }
+
+    func testInvalidOriginalSignaturePreventsReopeningAndRetainsStaging() throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let current = try makeApp(root, "Current.app", contents: "old")
+        let new = try makeApp(root, "New.app", contents: "new")
+        var parentExited = false
+        let installer = UpdateInstaller(validate: { _, _ in
+            if parentExited { throw UpdateInstaller.InstallerError.invalidSignature }
+        })
+        let update = try installer.prepare(newApp: new, currentApp: current, expectedVersion: "1.1.0")
+        let result = installer.install(update, waitForExit: {
+            parentExited = true
+            return true
+        }, reopenOriginal: {
+            XCTFail("Do not launch an unverified app")
+        }) { _ in
+            XCTFail("Do not install an unverified app")
+            return .failed
+        }
+        XCTAssertEqual(result, .needsRecovery)
+        XCTAssertEqual(try readApp(current), "old")
+        XCTAssertEqual(try readApp(update.replacement), "new")
     }
 }

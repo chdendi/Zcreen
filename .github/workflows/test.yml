@@ -24,14 +24,6 @@ jobs:
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
           UNIVERSAL_BUILD=1 bash Scripts/bundle.sh --skip-build --version 1.2.3 --output-dir "$work"
-          ditto -c -k --keepParent "$work/Zcreen.app" "$work/Zcreen-v1.2.3.zip"
-          ditto -x -k "$work/Zcreen-v1.2.3.zip" "$work/unpacked"
-          app="$work/unpacked/Zcreen.app"
-          binary="$app/Contents/MacOS/Zcreen"
-          codesign --verify --deep --strict --all-architectures "$app"
-          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "1.2.3"
-          test "$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")" = "13.0"
-          for arch in arm64 x86_64; do
-            xcrun lipo "$binary" -verify_arch "$arch"
-            xcrun vtool -arch "$arch" -show-build "$binary" | grep -Eq 'minos +13\.0$'
-          done
+          xattr -w com.zcreen.archive-test metadata "$work/Zcreen.app/Contents/Resources/AppIcon.icns"
+          ditto -c -k --sequesterRsrc --keepParent "$work/Zcreen.app" "$work/Zcreen-v1.2.3.zip"
+          bash Scripts/verify-release-zip.sh "$work/Zcreen-v1.2.3.zip" 1.2.3

@@ -156,7 +156,7 @@ UNIVERSAL_BUILD=1 bash Scripts/bundle.sh \
     --output-dir "${ARTIFACT_DIR}"
 
 echo "==> Creating ${ZIP_NAME}..."
-ditto -c -k --keepParent "${APP_BUNDLE}" "${ZIP_NAME}"
+ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${ZIP_NAME}"
 
 if [[ ${#notarytool_args[@]} -gt 0 ]]; then
     echo "==> Notarizing ${ZIP_NAME}..."
@@ -164,8 +164,10 @@ if [[ ${#notarytool_args[@]} -gt 0 ]]; then
     echo "==> Stapling ${APP_BUNDLE}..."
     xcrun stapler staple "${APP_BUNDLE}"
     rm -f "${ZIP_NAME}"
-    ditto -c -k --keepParent "${APP_BUNDLE}" "${ZIP_NAME}"
+    ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${ZIP_NAME}"
 fi
+
+bash Scripts/verify-release-zip.sh "${ZIP_NAME}" "${VERSION}" "${APP_NAME}"
 
 echo "==> Creating ${DMG_NAME}..."
 DMG_TEMP="$(mktemp -d "${TMPDIR:-/tmp}/${APP_NAME}.release.XXXXXX")"

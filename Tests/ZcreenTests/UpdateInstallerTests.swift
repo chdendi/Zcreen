@@ -17,7 +17,17 @@ final class UpdateInstallerTests: XCTestCase {
 
         // Use the release command and an extensionless archive like the URLSession download.
         let archive = root.appendingPathComponent("download")
-        XCTAssertEqual(try run("/usr/bin/ditto", arguments: ["-c", "-k", "--keepParent", app.path, archive.path]), 0)
+        XCTAssertEqual(try run("/usr/bin/ditto", arguments: [
+            "-c", "-k", "--sequesterRsrc", "--keepParent", app.path, archive.path
+        ]), 0)
+        // v1.2.6 extracts via unzip. Sidecar files inside Zcreen.app invalidate its signature.
+        let legacy = root.appendingPathComponent("Legacy")
+        XCTAssertEqual(try run("/usr/bin/unzip", arguments: ["-oq", archive.path, "-d", legacy.path]), 0)
+        let legacyApp = legacy.appendingPathComponent("Zcreen.app")
+        XCTAssertEqual(try readApp(legacyApp), "payload")
+        let contents = try FileManager.default.subpathsOfDirectory(atPath: legacyApp.path)
+        XCTAssertFalse(contents.contains { ($0 as NSString).lastPathComponent.hasPrefix("._") })
+
         let extracted = try UpdateInstaller.extractApp(from: archive, into: root.appendingPathComponent("Extracted"))
         XCTAssertEqual(try readApp(extracted), "payload")
         let link = extracted.appendingPathComponent(linkName)

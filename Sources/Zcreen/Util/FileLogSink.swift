@@ -140,6 +140,13 @@ final class FileLogSink {
         }
     }
 
+    static func isManagedLog(_ file: URL) -> Bool {
+        guard file.lastPathComponent.range(of: #"^zcreen-[0-9]{8}(\.1)?\.log\z"#, options: .regularExpression) != nil,
+              let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        else { return false }
+        return values.isRegularFile == true && values.isSymbolicLink == false
+    }
+
     private func cleanupOldFiles(referenceDate: Date) {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(at: logsDirectory,
@@ -147,7 +154,7 @@ final class FileLogSink {
                                                        options: [.skipsHiddenFiles])
         else { return }
         let cutoff = referenceDate.addingTimeInterval(-Double(retentionDays) * 86_400)
-        for url in entries where url.pathExtension == "log" {
+        for url in entries where Self.isManagedLog(url) {
             guard let mod = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
                   mod < cutoff
             else { continue }

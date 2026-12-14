@@ -80,3 +80,64 @@ final class FeedbackTests: XCTestCase {
         XCTAssertTrue(files.fileExists(atPath: link.path))
     }
 }
+
+extension FeedbackTests {
+    func testUTF8FeedbackCutoff() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let filename = "zcreen-20261214.log"
+        try Data("标题\nnext\n".utf8).write(to: dir.appendingPathComponent(filename))
+        let b = FeedbackReportBuilder(
+            logsDirectory: dir, outputDirectory: dir, version: "test", systemVersion: "test",
+            maximumLogBytes: 7)
+        let report = try b.build(description: "test", includeLogs: true)
+        let content = try Data(
+            contentsOf: report.directory.appendingPathComponent("Feedback/" + filename))
+        XCTAssertNotNil(String(data: content, encoding: .utf8))
+    }
+}
+
+extension FeedbackTests {
+    func testCancelOrCloseDiscardsLateReportWithoutOpeningMail() throws {
+        var deliver: ((Result<FeedbackReport, Error>) -> Void)?
+        let controller = FeedbackController(prepare: { _, logs, completion in
+            XCTAssertFalse(logs)
+            deliver = completion
+        }, composeEmail: { XCTFail("A cancelled report must never open Mail"); return nil })
+        controller.descriptionText = "Test"
+        for cancel in [true, false] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            controller.createDraft()
+            XCTAssertTrue(controller.isPreparing)
+            if cancel { controller.dismiss() }
+            else { controller.windowWillClose(Notification(name: .init("Closed"))) }
+            let report = FeedbackReport(directory: root, archive: root.appendingPathComponent("report.zip"),
+                                        subject: "Test", body: "Test", attachedLogCount: 0)
+            try XCTUnwrap(deliver)(.success(report))
+            XCTAssertFalse(controller.isPreparing)
+            XCTAssertNil(controller.report)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+        }
+    }
+
+    func testChangingInputsInvalidatesTheOldAttachment() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let controller = FeedbackController(prepare: { text, _, completion in
+            completion(.success(FeedbackReport(directory: root, archive: root.appendingPathComponent("report.zip"),
+                                               subject: "Test", body: text, attachedLogCount: 0)))
+        }, composeEmail: { nil })
+        controller.descriptionText = "A"
+        controller.includeLogs = true
+        controller.createDraft()
+        XCTAssertNotNil(controller.report)
+        controller.includeLogs = false
+        XCTAssertNil(controller.report)
+        controller.createDraft()
+        XCTAssertNotNil(controller.report)
+        controller.descriptionText = "B"
+        XCTAssertNil(controller.report)
+    }
+}

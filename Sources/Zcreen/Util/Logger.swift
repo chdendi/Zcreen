@@ -13,37 +13,37 @@ struct AppLogger {
 
     func debug(_ message: @autoclosure () -> String) {
         let m = message()
-        osLog.debug("\(m, privacy: .public)")
+        osLog.debug("\(m, privacy: .private)")
         FileLogSink.shared.append(level: "DEBUG", category: category, message: m)
     }
 
     func info(_ message: @autoclosure () -> String) {
         let m = message()
-        osLog.info("\(m, privacy: .public)")
+        osLog.info("\(m, privacy: .private)")
         FileLogSink.shared.append(level: "INFO", category: category, message: m)
     }
 
     func notice(_ message: @autoclosure () -> String) {
         let m = message()
-        osLog.notice("\(m, privacy: .public)")
+        osLog.notice("\(m, privacy: .private)")
         FileLogSink.shared.append(level: "NOTICE", category: category, message: m)
     }
 
     func warning(_ message: @autoclosure () -> String) {
         let m = message()
-        osLog.warning("\(m, privacy: .public)")
+        osLog.warning("\(m, privacy: .private)")
         FileLogSink.shared.append(level: "WARN", category: category, message: m)
     }
 
     func error(_ message: @autoclosure () -> String) {
         let m = message()
-        osLog.error("\(m, privacy: .public)")
+        osLog.error("\(m, privacy: .private)")
         FileLogSink.shared.append(level: "ERROR", category: category, message: m)
     }
 
     func critical(_ message: @autoclosure () -> String) {
         let m = message()
-        osLog.critical("\(m, privacy: .public)")
+        osLog.critical("\(m, privacy: .private)")
         FileLogSink.shared.append(level: "CRIT", category: category, message: m)
     }
 }

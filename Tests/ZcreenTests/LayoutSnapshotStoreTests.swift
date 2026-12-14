@@ -299,6 +299,78 @@ final class LayoutSnapshotStoreTests: XCTestCase {
         XCTAssertEqual(restored.windows.first?.windowTitle, "First")
     }
 
+    func testArchiveThrottleUsesTimeOfCopyRatherThanSourceModificationDate() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LayoutSnapshotStore(snapshotDirectory: directory, loadExisting: false)
+        let layout = LayoutSnapshot(profileKey: "desk", profileLabel: "Desk", timestamp: Date(), windows: [])
+        XCTAssertTrue(store.save(snapshot: layout))
+        let file = try XCTUnwrap(store.snapshotFileURL(for: "desk"))
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-1200)],
+                                              ofItemAtPath: file.path)
+        XCTAssertTrue(store.save(snapshot: layout))
+        XCTAssertTrue(store.save(snapshot: layout))
+        XCTAssertEqual(store.historyVersions(in: store.historyDirectory(for: "desk")).count, 1)
+    }
+
+    func testFirstOverwriteAfterLaunchPreservesTheStartupLayoutEvenDuringThrottle() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let initial = LayoutSnapshotStore(snapshotDirectory: directory, loadExisting: false)
+        func layout(_ title: String) -> LayoutSnapshot {
+            LayoutSnapshot(profileKey: "desk", profileLabel: "Desk", timestamp: Date(),
+                windows: [makeWindowSnapshot(bundleId: "app", appName: "App", title: title)])
+        }
+        XCTAssertTrue(initial.save(snapshot: layout("Old")))
+        XCTAssertTrue(initial.save(snapshot: layout("Before restart")))
+        let reloaded = LayoutSnapshotStore(snapshotDirectory: directory)
+        XCTAssertTrue(reloaded.save(snapshot: layout("First capture")))
+        XCTAssertTrue(reloaded.save(snapshot: layout("Second capture")))
+        XCTAssertEqual(reloaded.historyVersions(in: reloaded.historyDirectory(for: "desk")).count, 2)
+        XCTAssertTrue(try reloaded.activatePreviousVersion(profileKey: "desk"))
+        XCTAssertEqual(reloaded.load(profileKey: "desk")?.windows, layout("Before restart").windows)
+    }
+
+    func testStartupBackupFailurePreservesOriginalFileAndCanRetry() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let original = LayoutSnapshot(profileKey: "desk", profileLabel: "Desk", timestamp: Date(),
+            windows: [makeWindowSnapshot(bundleId: "app", appName: "App", title: "Saved")])
+        let store = LayoutSnapshotStore(snapshotDirectory: directory)
+        XCTAssertTrue(store.save(snapshot: original))
+        let reloaded = LayoutSnapshotStore(snapshotDirectory: directory)
+        let file = try XCTUnwrap(reloaded.snapshotFileURL(for: "desk"))
+        let bytes = try Data(contentsOf: file)
+        let blocked = directory.appendingPathComponent("history")
+        try Data().write(to: blocked)
+        let replacement = LayoutSnapshot(profileKey: "desk", profileLabel: "Desk", timestamp: Date(), windows: [])
+        XCTAssertFalse(reloaded.save(snapshot: replacement))
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertEqual(reloaded.load(profileKey: "desk")?.windows, original.windows)
+        try FileManager.default.removeItem(at: blocked)
+        XCTAssertTrue(reloaded.save(snapshot: replacement))
+        XCTAssertTrue(try reloaded.activatePreviousVersion(profileKey: "desk"))
+        XCTAssertEqual(reloaded.load(profileKey: "desk")?.windows, original.windows)
+    }
+
+    func testSelectedHistoryVersionMustStillExist() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LayoutSnapshotStore(snapshotDirectory: directory, loadExisting: false)
+        func layout(_ title: String) -> LayoutSnapshot {
+            LayoutSnapshot(profileKey: "desk", profileLabel: "Desk", timestamp: Date(timeIntervalSince1970: 500),
+                windows: [makeWindowSnapshot(bundleId: "app", appName: "App", title: title)])
+        }
+        XCTAssertTrue(store.save(snapshot: layout("First")))
+        XCTAssertTrue(store.save(snapshot: layout("Second")))
+        store.archiveCurrentVersion(profileKey: "desk", force: true)
+        XCTAssertTrue(store.save(snapshot: layout("Last")))
+        XCTAssertFalse(try store.activateVersion(profileKey: "desk", selected: layout("Missing")))
+        XCTAssertEqual(store.load(profileKey: "desk")?.windows, layout("Last").windows)
+        XCTAssertTrue(try store.activateVersion(profileKey: "desk", selected: layout("First")))
+        XCTAssertEqual(store.load(profileKey: "desk")?.windows, layout("First").windows)
+    }
+
     func testHistoryKeepsOnlyTheNewestVersions() {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

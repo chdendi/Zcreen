@@ -147,6 +147,23 @@ final class WindowMatcherTests: XCTestCase {
         XCTAssertTrue(assignments[0].isLowConfidence)
     }
 
+    func testContradictoryTitlesCannotUseEnumerationOrderToBreakTies() {
+        let saved = ["Client-A", "Client-B"].map {
+            makeSnapshot(title: $0, width: 800, height: 600, screenKey: "main")
+        }
+        let running = ["Project-C", "Project-D"].map {
+            makeCandidate(title: $0, width: 800, height: 600, screenKey: "main")
+        }
+        XCTAssertTrue(WindowMatcher.match(saved: saved, running: running).isEmpty)
+        XCTAssertTrue(WindowMatcher.match(saved: saved, running: Array(running.reversed())).isEmpty)
+    }
+
+    func testPreprocessedTitlesKeepWhitespaceAndCaseNormalization() {
+        let saved = [makeSnapshot(title: " \nDocument  ", width: 800, height: 600)]
+        let running = [makeCandidate(title: "document", width: 700, height: 300)]
+        XCTAssertEqual(WindowMatcher.match(saved: saved, running: running).first?.score, 1200)
+    }
+
     private func makeSnapshot(title: String?, width: Double, height: Double,
                               role: String? = "AXWindow", subrole: String? = "AXStandardWindow",
                               screenName: String = "Main", screenKey: String? = nil) -> WindowSnapshot {

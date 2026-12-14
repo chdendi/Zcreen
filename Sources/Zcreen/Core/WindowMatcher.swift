@@ -46,7 +46,8 @@ enum WindowMatcher {
     /// shrinking the window, which is exactly when the heuristics below are least reliable.
     /// `savedElements` is aligned with `saved`; `runningElements` with `running`.
     static func match(saved: [WindowSnapshot], running: [WindowMatchCandidate],
-                      savedElements: [AXUIElement?], runningElements: [AXUIElement]) -> [WindowMatchAssignment] {
+                      savedElements: [AXUIElement?], runningElements: [AXUIElement],
+                      previouslyAmbiguous: Bool = false) -> [WindowMatchAssignment] {
         var assignments: [WindowMatchAssignment] = []
         var usedSaved = Set<Int>()
         var usedRunning = Set<Int>()
@@ -67,7 +68,7 @@ enum WindowMatcher {
         // Strictness follows the full group: identity pairing must not turn an ambiguous
         // leftover into a "only candidate" match.
         let heuristic = match(saved: remainingSaved.map { saved[$0] }, running: remainingRunning.map { running[$0] },
-                              allowLowConfidence: saved.count <= 1 && running.count <= 1)
+                              allowLowConfidence: !previouslyAmbiguous && saved.count <= 1 && running.count <= 1)
         assignments += heuristic.map {
             WindowMatchAssignment(savedIndex: remainingSaved[$0.savedIndex],
                                   runningIndex: remainingRunning[$0.runningIndex],
@@ -80,20 +81,51 @@ enum WindowMatcher {
         match(saved: saved, running: running, allowLowConfidence: saved.count <= 1 && running.count <= 1)
     }
 
+    private struct BestScore {
+        var value = Int.min
+        var tied = false
+
+        mutating func record(_ score: Int) {
+            if score > value {
+                value = score
+                tied = false
+            } else if score == value {
+                tied = true
+            }
+        }
+
+        func uniquelyPrefers(_ score: Int) -> Bool { !tied && score == value }
+    }
+
     private static func match(saved: [WindowSnapshot], running: [WindowMatchCandidate],
                               allowLowConfidence: Bool) -> [WindowMatchAssignment] {
         // Compute every (saved, running) pair once, then greedily pick best-score pairs while
         // skipping already-claimed indices and ambiguous weak matches.
         // O(N² log N) instead of repeatedly scanning for the maximum in O(N³).
-        var pairs: [WindowMatchAssignment] = []
+        let savedTitles = saved.map { normalized($0.windowTitle) }
+        let runningTitles = running.map { normalized($0.title) }
+        var bestSaved = Array(repeating: BestScore(), count: saved.count)
+        var bestRunning = Array(repeating: BestScore(), count: running.count)
+        var pairs: [(assignment: WindowMatchAssignment, conflictingTitles: Bool)] = []
         pairs.reserveCapacity(saved.count * running.count)
         for savedIndex in saved.indices {
             for runningIndex in running.indices {
-                let s = score(saved: saved[savedIndex], running: running[runningIndex])
-                pairs.append(WindowMatchAssignment(savedIndex: savedIndex, runningIndex: runningIndex, score: s))
+                let (score, conflict) = score(saved: saved[savedIndex], running: running[runningIndex],
+                                              savedTitle: savedTitles[savedIndex], runningTitle: runningTitles[runningIndex])
+                let pair = WindowMatchAssignment(savedIndex: savedIndex, runningIndex: runningIndex, score: score)
+                guard score > 0, allowLowConfidence || !pair.isLowConfidence else { continue }
+                bestSaved[savedIndex].record(score)
+                bestRunning[runningIndex].record(score)
+                pairs.append((pair, conflict))
             }
         }
-        pairs.sort { $0.score > $1.score }
+        // Size and screen alone can outscore a title conflict. Do not use enumeration
+        // order as a tie-breaker when both documents have explicitly different names.
+        pairs.removeAll { pair, conflict in
+            conflict && (!bestSaved[pair.savedIndex].uniquelyPrefers(pair.score) ||
+                         !bestRunning[pair.runningIndex].uniquelyPrefers(pair.score))
+        }
+        pairs.sort { $0.assignment.score > $1.assignment.score }
 
         var usedSaved = Set<Int>()
         var usedRunning = Set<Int>()
@@ -101,12 +133,8 @@ enum WindowMatcher {
         let limit = min(saved.count, running.count)
         assignments.reserveCapacity(limit)
 
-        for pair in pairs {
+        for (pair, _) in pairs {
             if assignments.count == limit { break }
-            // Weak unnamed-window matches remain useful, but contradictory evidence
-            // must not force a new document into an unrelated saved window's slot.
-            if pair.score <= 0 { break }
-            if pair.isLowConfidence && !allowLowConfidence { continue }
             if usedSaved.contains(pair.savedIndex) || usedRunning.contains(pair.runningIndex) { continue }
             assignments.append(pair)
             usedSaved.insert(pair.savedIndex)
@@ -116,11 +144,10 @@ enum WindowMatcher {
         return assignments
     }
 
-    static func score(saved: WindowSnapshot, running: WindowMatchCandidate) -> Int {
+    private static func score(saved: WindowSnapshot, running: WindowMatchCandidate,
+                              savedTitle: String?, runningTitle: String?) -> (Int, Bool) {
         var score = 0
-
-        let savedTitle = normalized(saved.windowTitle)
-        let runningTitle = normalized(running.title)
+        var conflict = false
 
         if let savedTitle {
             if let runningTitle {
@@ -130,6 +157,7 @@ enum WindowMatcher {
                     score += 400
                 } else {
                     score -= 250
+                    conflict = true
                 }
             } else {
                 score -= 100
@@ -161,7 +189,7 @@ enum WindowMatcher {
             abs(saved.frame.height - Double(running.frame.height))
         score += max(0, 120 - Int(sizeDelta.rounded()))
 
-        return score
+        return (score, conflict)
     }
 
     private static func normalized(_ title: String?) -> String? {

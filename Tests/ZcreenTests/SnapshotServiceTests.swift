@@ -297,6 +297,91 @@ final class SnapshotServiceTests: XCTestCase {
         XCTAssertTrue(known.first.flatMap { $0 }.map { CFEqual($0, element) } == true)
     }
 
+    func testStableNewWindowJoinsASmallerCaptureWithoutErasingMissingWindows() {
+        let fixture = makeFixture()
+        let old = [makeWindow(bundleId: "a", title: "A", x: 10), makeWindow(bundleId: "a", title: "B", x: 400)]
+        let next = makeWindow(bundleId: "a", title: "C", x: 600)
+        capture(fixture, [(old[0], AXUIElementCreateApplication(910)), (old[1], AXUIElementCreateApplication(911))])
+        _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+        capture(fixture, [(next, AXUIElementCreateApplication(912))])
+        fixture.store.incompleteBundleIds = ["a"]
+        for _ in 0..<5 { _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false) }
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows, old)
+        fixture.store.incompleteBundleIds = []
+        _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows, old)
+        for _ in 0..<100 { _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false) }
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows, old + [next])
+    }
+
+    func testMinimizedAndTemporarilyMissingWindowsSurviveRepeatedCaptures() {
+        let fixture = makeFixture()
+        let first = makeWindow(bundleId: "a", title: "A", x: 10)
+        let minimized = makeWindow(bundleId: "a", title: "B", x: 400)
+        let other = makeWindow(bundleId: "a", title: "C", x: 600)
+        let a = AXUIElementCreateApplication(913)
+        let b = AXUIElementCreateApplication(914)
+        capture(fixture, [(first, a), (minimized, b)])
+        _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+        capture(fixture, [(first, a)])
+        for _ in 0..<5 { _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false) }
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows, [first, minimized])
+        fixture.store.minimized = ["a": [b]]
+        capture(fixture, [(first, a), (other, AXUIElementCreateApplication(915))])
+        for _ in 0..<5 { _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false) }
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows, [first, minimized, other])
+    }
+
+    func testLateUniqueWindowRetainsOneProtectedSlotUntilMoved() {
+        let fixture = makeFixture()
+        let original = makeWindow(bundleId: "a", title: "Document", x: 10)
+        fixture.store.storedSnapshots["main"] = makeSnapshot(windows: [original])
+        fixture.service.recordRestoreOutcome(.init(profileKey: "main", placedCount: 0, drifted: [],
+                                                  orphans: [], unresolved: [original]))
+        let window = AXUIElementCreateApplication(916)
+        capture(fixture, [(makeWindow(bundleId: "a", title: "Document", x: 500), window)])
+        _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+        fixture.clock.advance(by: Constants.Timing.restoreGuardLifetime + 1)
+        _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows, [original])
+        let moved = makeWindow(bundleId: "a", title: "Document", x: 700)
+        capture(fixture, [(moved, window)])
+        _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows, [moved])
+    }
+
+    func testLateReopenedWindowWithNewAXIdentityDoesNotDuplicateASmallerCapture() {
+        let fixture = makeFixture()
+        let old = makeWindow(bundleId: "a", title: "Document", x: 10)
+        let other = makeWindow(bundleId: "a", title: "Other", x: 50)
+        capture(fixture, [(old, AXUIElementCreateApplication(921)), (other, AXUIElementCreateApplication(922))])
+        _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+        fixture.service.recordRestoreOutcome(.init(profileKey: "main", placedCount: 0, drifted: [],
+                                                  orphans: [], unresolved: [old]))
+        let reopened = AXUIElementCreateApplication(923)
+        capture(fixture, [(makeWindow(bundleId: "a", title: "Document", x: 300), reopened)])
+        for _ in 0..<5 { _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false) }
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows, [old, other])
+        let moved = makeWindow(bundleId: "a", title: "Document", x: 700)
+        capture(fixture, [(moved, reopened)])
+        _ = fixture.service.saveCurrentLayout(trigger: .periodic, force: false)
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows, [moved, other])
+    }
+
+    func testSnapReleasesExistingGuardForThatWindow() {
+        let fixture = makeFixture()
+        let saved = makeWindow(bundleId: "a", title: "Document", x: 10)
+        let current = makeWindow(bundleId: "a", title: "Document", x: 500)
+        let window = AXUIElementCreateApplication(917)
+        fixture.store.storedSnapshots["main"] = makeSnapshot(windows: [saved])
+        fixture.service.recordRestoreOutcome(.init(profileKey: "main", placedCount: 0,
+            drifted: [.init(window: window, saved: saved, frame: current.frame.cgRect)], orphans: [], unresolved: []))
+        fixture.service.userDidSnap(window)
+        capture(fixture, [(current, window)])
+        _ = fixture.service.saveCurrentLayout(trigger: .snapBar, force: false)
+        XCTAssertEqual(fixture.store.storedSnapshots["main"]?.windows, [current])
+    }
+
     private func capture(_ fixture: Fixture, _ windows: [(WindowSnapshot, AXUIElement?)]) {
         let sorted = windows.sorted { LayoutSnapshotStore.compareWindowSnapshots($0.0, $1.0) }
         fixture.store.nextCapturedSnapshot = makeSnapshot(windows: sorted.map(\.0))
@@ -386,6 +471,7 @@ private final class StubSnapshotStore: LayoutSnapshotStore {
     var nextCapturedSnapshot = LayoutSnapshot(profileKey: "", profileLabel: "", timestamp: Date(), windows: [])
     var nextCapturedElements: [AXUIElement?] = []
     var incompleteBundleIds: Set<String> = []
+    var minimized: [String: [AXUIElement]] = [:]
 
     override var isRestoreInFlight: Bool { inFlight }
 
@@ -421,6 +507,6 @@ private final class StubSnapshotStore: LayoutSnapshotStore {
                                 windowFilter: WindowFilter) -> CapturedLayout {
         lastExcludeAppMatchers = excludeAppMatchers
         return CapturedLayout(snapshot: nextCapturedSnapshot, elements: nextCapturedElements,
-                              incompleteBundleIds: incompleteBundleIds)
+                              incompleteBundleIds: incompleteBundleIds, minimizedElements: minimized)
     }
 }

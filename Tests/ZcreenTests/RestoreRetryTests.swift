@@ -6,6 +6,19 @@ final class RestoreRetryTests: XCTestCase {
     private let savedFrame = CGRect(x: 20, y: 30, width: 600, height: 400)
     private let evictedFrame = CGRect(x: 200, y: 300, width: 500, height: 350)
 
+    func testWindowsOfClosedAppsAreReportedSeparatelyWithoutRetries() throws {
+        let scheduler = RetryScheduler()
+        let store = makeStore(scheduler: scheduler, running: [])
+        var outcome: RestoreOutcome?
+        store.restoreSnapshot(snapshot([saved("a"), saved("b")]), windowManager: RetryWindowManager(),
+                              windowFilter: WindowFilter(configuration: .empty)) { outcome = $0 }
+        let result = try XCTUnwrap(outcome)
+        XCTAssertEqual(result.inactiveWindowCount, 2)
+        XCTAssertEqual(result.placedCount, 0)
+        XCTAssertTrue(result.unresolved.isEmpty)
+        XCTAssertTrue(scheduler.actions.isEmpty)
+    }
+
     func testRetryMovesOnlyWindowsThatWereMissing() {
         let scheduler = RetryScheduler()
         let manager = RetryWindowManager()
@@ -186,6 +199,128 @@ final class RestoreRetryTests: XCTestCase {
         XCTAssertEqual(result.orphans.count, 2)
         XCTAssertTrue(result.orphans.allSatisfy { $0.bundleId == "a" })
         XCTAssertEqual(result.placedCount, 1)
+    }
+
+    func testRetryPreservesStrictnessOfOriginalWindowGroup() {
+        let scheduler = RetryScheduler()
+        let manager = RetryWindowManager()
+        manager.windows = [window(bundle: "a", pid: 501, title: "First"),
+                           window(bundle: "a", pid: 502, title: "NewDoc", frame: savedFrame.offsetBy(dx: 50, dy: 0))]
+        let store = makeStore(scheduler: scheduler, running: ["a"])
+        let savedWindows = [saved("a", title: "First"), saved("a", title: "OldDoc")]
+        var result: RestoreOutcome?
+        store.restoreSnapshot(snapshot(savedWindows), windowManager: manager,
+                              windowFilter: WindowFilter(configuration: .empty)) { result = $0 }
+        while !scheduler.actions.isEmpty { scheduler.runNext() }
+        XCTAssertEqual(manager.moves, 1)
+        XCTAssertEqual(result?.unresolved, [savedWindows[1]])
+    }
+
+    func testManualCheckpointCancelsOldVerificationAndSuppressesCompletion() {
+        let scheduler = RetryScheduler()
+        let manager = RetryWindowManager()
+        manager.windows = [window(bundle: "a", pid: 501)]
+        manager.frameOverride = evictedFrame
+        let (store, service) = makeSnapshotService(scheduler: scheduler, manager: manager, entry: saved("a"))
+        service.onRestoreFinished = { _ in XCTFail("Canceled restore must not update user-facing status") }
+        _ = service.restoreCurrentLayout()
+        _ = service.saveCurrentLayout(trigger: .manual, force: true)
+        XCTAssertFalse(store.isRestoreInFlight)
+        scheduler.runNext()
+        XCTAssertEqual(manager.moves, 1)
+        XCTAssertEqual(store.load(profileKey: "main")?.windows.first?.frame.cgRect, evictedFrame)
+    }
+
+    func testFailedManualCheckpointKeepsOldVerification() throws {
+        let scheduler = RetryScheduler()
+        let manager = RetryWindowManager()
+        manager.windows = [window(bundle: "a", pid: 501)]
+        manager.frameOverride = evictedFrame
+        let (store, service) = makeSnapshotService(scheduler: scheduler, manager: manager, entry: saved("a"))
+        let file = try XCTUnwrap(store.snapshotFileURL(for: "main"))
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        _ = service.restoreCurrentLayout()
+        guard case .failed = service.saveCurrentLayout(trigger: .manual, force: true) else {
+            return XCTFail("An unwritable checkpoint should not commit")
+        }
+        XCTAssertTrue(store.isRestoreInFlight)
+        scheduler.runNext()
+        XCTAssertEqual(manager.moves, 2)
+    }
+
+    func testSnapExemptsJustOneWindowFromVerificationAndRecordsInitialMovesOnly() {
+        let scheduler = RetryScheduler()
+        let manager = RetryWindowManager()
+        let first = window(bundle: "a", pid: 501)
+        let other = window(bundle: "b", pid: 502)
+        manager.windows = [first, other]
+        manager.frameOverride = evictedFrame
+        let store = makeStore(scheduler: scheduler, running: ["a", "b"])
+        var originalFrames: [CGRect] = []
+        store.onRestoreMove = { _, original, _ in originalFrames.append(original) }
+        store.restoreSnapshot(snapshot([saved("a"), saved("b")]), windowManager: manager,
+                              windowFilter: WindowFilter(configuration: .empty))
+        store.userDidSnap(first.axWindow)
+        scheduler.runNext()
+        XCTAssertEqual(manager.moved.filter { CFEqual($0.window, first.axWindow) }.count, 1)
+        XCTAssertEqual(manager.moved.filter { CFEqual($0.window, other.axWindow) }.count, 2)
+        XCTAssertEqual(originalFrames, [evictedFrame, evictedFrame])
+    }
+
+    func testSnapDuringRetryExcludesNewlyVisibleWindow() {
+        let scheduler = RetryScheduler()
+        let manager = RetryWindowManager()
+        let (store, service) = makeSnapshotService(scheduler: scheduler, manager: manager, entry: saved("a"))
+        let first = window(bundle: "a", pid: 501)
+        store.rememberIdentities(profileKey: "main", windows: [saved("a")], elements: [first.axWindow])
+        _ = service.restoreCurrentLayout()
+        manager.windows = [first]
+        service.userDidSnap(first.axWindow)
+        while !scheduler.actions.isEmpty { scheduler.runNext() }
+        XCTAssertEqual(manager.moves, 0)
+        XCTAssertFalse(store.isRestoreInFlight)
+    }
+
+    func testSnapOfPreviouslyUnknownWindowDuringRetryIsNotReboundToOldTarget() {
+        let scheduler = RetryScheduler()
+        let manager = RetryWindowManager()
+        let (store, service) = makeSnapshotService(scheduler: scheduler, manager: manager, entry: saved("a"))
+        _ = service.restoreCurrentLayout()
+        let first = window(bundle: "a", pid: 501)
+        manager.windows = [first]
+        service.userDidSnap(first.axWindow)
+        while !scheduler.actions.isEmpty { scheduler.runNext() }
+        _ = service.saveCurrentLayout(trigger: .periodic, force: false)
+        XCTAssertEqual(manager.moves, 0)
+        XCTAssertEqual(store.load(profileKey: "main")?.windows.map { $0.frame.cgRect }, [evictedFrame])
+    }
+
+    func testRetryDriftedRechecksAXIdentityAndSkipsUserMoves() throws {
+        let scheduler = RetryScheduler()
+        let manager = RetryWindowManager()
+        let (_, service) = makeSnapshotService(scheduler: scheduler, manager: manager, entry: saved("a"))
+        let first = window(bundle: "a", pid: 501)
+        manager.windows = [first]
+        manager.frameOverride = evictedFrame
+        var result: RestoreOutcome?
+        service.onRestoreFinished = { result = $0 }
+        _ = service.restoreCurrentLayout()
+        scheduler.runNext()
+        let failure = try XCTUnwrap(result)
+        XCTAssertEqual(failure.drifted.count, 1)
+        let initialMoves = manager.moves
+        manager.windows = [window(bundle: "a", pid: 502)]
+        XCTAssertEqual(service.retryDrifted(failure).unresolved.count, 1)
+        manager.windows = [window(bundle: "a", pid: 501, frame: evictedFrame.offsetBy(dx: 100, dy: 0))]
+        XCTAssertEqual(service.retryDrifted(failure).unresolved.count, 1)
+        XCTAssertEqual(manager.moves, initialMoves)
+        manager.windows = [first]
+        manager.frameOverride = nil
+        let retry = service.retryDrifted(failure)
+        XCTAssertEqual(retry.placedCount, 1)
+        XCTAssertTrue(retry.isComplete)
+        XCTAssertEqual(manager.moves, initialMoves + 1)
     }
 
     private func makeStore(scheduler: RetryScheduler, running: Set<String>) -> LayoutSnapshotStore {

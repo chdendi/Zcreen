@@ -8,6 +8,8 @@ struct CapturedLayout {
     /// Aligned by index with `snapshot.windows`; nil when the source element is unknown.
     let elements: [AXUIElement?]
     var incompleteBundleIds: Set<String> = []
+    /// Minimized windows are intentionally invisible to a capture, not evidence of closure.
+    var minimizedElements: [String: [AXUIElement]] = [:]
 }
 
 /// What a finished restore actually achieved. Saves use it to keep windows that were not
@@ -41,6 +43,8 @@ struct RestoreOutcome {
     /// Saved windows of running apps that were never placed.
     let unresolved: [WindowSnapshot]
     var verified: [Placement] = []
+    var canceled = false
+    var inactiveWindowCount = 0
 
     var isComplete: Bool { drifted.isEmpty && unresolved.isEmpty }
 }
@@ -50,10 +54,14 @@ class LayoutSnapshotStore: ObservableObject {
 
     private let snapshotDir: URL
     private var cache: [String: LayoutSnapshot] = [:]
+    /// Never lose the last pre-launch layout to a cold capture during archive throttling.
+    private var needsLaunchArchive = Set<String>()
     private weak var screenDetector: ScreenDetector?
     /// The in-flight restore, if any. Retry and verification closures only act while their
     /// run is still the active one, so a newer restore or a cancel silently ends older chains.
     private var activeRestore: RestoreRun?
+    var onRestoreMove: ((AXUIElement, CGRect, CGRect) -> Void)?
+    var onStaleDisplays: (() -> Void)?
     /// Per profile: the AX element each saved entry was captured from in this session.
     private var windowIdentities: [String: [(snapshot: WindowSnapshot, element: AXUIElement)]] = [:]
     private let scheduleAfter: (TimeInterval, @escaping () -> Void) -> Void
@@ -87,8 +95,12 @@ class LayoutSnapshotStore: ObservableObject {
     func save(snapshot: LayoutSnapshot) -> Bool {
         do {
             let data = try encode(snapshot)
-            archiveCurrentVersion(profileKey: snapshot.profileKey, force: false)
+            let key = snapshot.profileKey
+            let preserveStartup = needsLaunchArchive.contains(key)
+            let stale = try archiveSnapshot(profileKey: key, force: preserveStartup,
+                                            fallback: preserveStartup ? cache[key] : nil)
             try write(snapshot, data: data)
+            pruneHistory(stale)
             Log.snapshot.info("Saved snapshot for '\(snapshot.profileLabel)' (\(snapshot.windows.count) windows)")
             return true
         } catch {
@@ -101,6 +113,7 @@ class LayoutSnapshotStore: ObservableObject {
         let fileURL = snapshotFileLocation(for: snapshot.profileKey)
         try data.write(to: fileURL, options: .atomic)
         cache[snapshot.profileKey] = snapshot
+        needsLaunchArchive.remove(snapshot.profileKey)
         savedProfileCount = cache.count
     }
 
@@ -142,6 +155,8 @@ class LayoutSnapshotStore: ObservableObject {
             .map { (key: $0.profileKey, label: $0.profileLabel, windowCount: $0.windows.count, date: $0.timestamp) }
     }
 
+    func savedTimestamp(for key: String) -> Date? { cache[key]?.timestamp }
+
     func savedAppNames(for profileKey: String) -> [String] {
         guard let snapshot = cache[profileKey] else { return [] }
         var seen = Set<String>()
@@ -163,6 +178,12 @@ class LayoutSnapshotStore: ObservableObject {
                        screens: [ScreenInfo], excludeAppMatchers: [AppMatcher] = [],
                        windowFilter: WindowFilter) -> CapturedLayout {
         let inventory = windowManager.getWindowInventory()
+        var minimized: [String: [AXUIElement]] = [:]
+        if windowFilter.excludeMinimized {
+            for window in inventory.windows where window.isMinimized {
+                minimized[window.bundleId ?? "", default: []].append(window.axWindow)
+            }
+        }
         let allWindows = inventory.windows.filter {
             windowFilter.allows(window: $0) &&
                 !isExcluded(bundleId: $0.bundleId, appName: $0.appName, excludeAppMatchers: excludeAppMatchers)
@@ -193,7 +214,7 @@ class LayoutSnapshotStore: ObservableObject {
             snapshot: LayoutSnapshot(profileKey: profileKey, profileLabel: profileLabel,
                                      timestamp: Date(), windows: pairs.map(\.snapshot)),
             elements: pairs.map { Optional($0.element) },
-            incompleteBundleIds: inventory.incompleteBundleIds
+            incompleteBundleIds: inventory.incompleteBundleIds, minimizedElements: minimized
         )
     }
 
@@ -227,6 +248,20 @@ class LayoutSnapshotStore: ObservableObject {
 
     var isRestoreInFlight: Bool { activeRestore != nil }
 
+    /// A snap supersedes retries and delayed frame verification for just this window.
+    func userDidSnap(_ window: AXUIElement) {
+        guard let run = activeRestore else { return }
+        let identities = identityElements(for: run.pending, profileKey: run.profileKey)
+        run.pending = zip(run.pending, identities).compactMap { saved, identity in
+            if let identity, CFEqual(window, identity) { return nil }
+            return saved
+        }
+        run.dropWindow(window)
+        if run.moved.isEmpty, run.pending.isEmpty {
+            completeRestore(run, drifted: [], canceled: run.placed.isEmpty)
+        }
+    }
+
     /// Stops the in-flight restore. Returns whether one was still placing or verifying windows.
     @discardableResult
     func cancelRestore() -> Bool {
@@ -250,17 +285,32 @@ class LayoutSnapshotStore: ObservableObject {
         let run = RestoreRun(profileKey: snapshot.profileKey, profileLabel: snapshot.profileLabel,
                              windowManager: windowManager, excludeAppMatchers: excludeAppMatchers,
                              windowFilter: windowFilter, pending: savedWindows, completion: completion)
+        run.topology = screenDetector?.topologyFingerprint
         activeRestore = run
         restoreAttempt(run, attempt: 0)
     }
 
+    /// A display notification may still be waiting on the main queue when an
+    /// earlier retry or final verification is due. Never replay stale coordinates.
+    private func canContinue(_ run: RestoreRun) -> Bool {
+        guard run === activeRestore else { return false }
+        guard let detector = screenDetector else { return true }
+        guard detector.topologyFingerprint == run.topology, detector.liveGeometryMatchesScreens() else {
+            cancelRestore()
+            onStaleDisplays?()
+            return false
+        }
+        return true
+    }
+
     private func restoreAttempt(_ run: RestoreRun, attempt: Int) {
-        guard run === activeRestore else { return }
+        guard canContinue(run) else { return }
         let available = run.windowManager.getWindows(bundleIds: Set(run.pending.map(\.bundleId))).filter { window in
             run.windowFilter.allows(window: window) && !run.isCompleted(window.axWindow) &&
                 !isExcluded(bundleId: window.bundleId, appName: window.appName,
                             excludeAppMatchers: run.excludeAppMatchers)
         }
+        guard canContinue(run) else { return }
         let currentScreens = currentScreensSnapshot()
         let activeApps = runningBundleIds()
         let savedByBundle = Dictionary(grouping: run.pending, by: \.bundleId)
@@ -271,8 +321,13 @@ class LayoutSnapshotStore: ObservableObject {
 
         for (bundleId, saved) in savedByBundle {
             let running = runningByBundle[bundleId] ?? []
+            if saved.count > 1 || running.count > 1 { run.ambiguousBundles.insert(bundleId) }
             guard !running.isEmpty else {
-                if activeApps.contains(bundleId) { stillPending.append(contentsOf: saved) }
+                if activeApps.contains(bundleId) {
+                    stillPending.append(contentsOf: saved)
+                } else {
+                    run.inactiveWindowCount += saved.count
+                }
                 continue
             }
             let candidates = running.map { window -> WindowMatchCandidate in
@@ -283,7 +338,8 @@ class LayoutSnapshotStore: ObservableObject {
             let assignments = WindowMatcher.match(
                 saved: saved, running: candidates,
                 savedElements: identityElements(for: saved, profileKey: run.profileKey),
-                runningElements: running.map(\.axWindow)
+                runningElements: running.map(\.axWindow),
+                previouslyAmbiguous: run.ambiguousBundles.contains(bundleId)
             )
             let matchedSaved = Set(assignments.map(\.savedIndex))
             let matchedRunning = Set(assignments.map(\.runningIndex))
@@ -292,7 +348,7 @@ class LayoutSnapshotStore: ObservableObject {
                 let window = running[assignment.runningIndex]
                 let target = savedWindow.resolvedFrame(using: currentScreens)
                 let label = assignment.isIdentity ? "identity" : (assignment.isLowConfidence ? "low-confidence" : "matched")
-                let name = savedWindow.windowTitle ?? savedWindow.appName
+                let name = savedWindow.appName
                 run.markPlaced(window.axWindow, saved: savedWindow)
                 // Re-setting a frame the window already has still makes apps re-layout and flicker.
                 if window.frame.isClose(to: target, tolerance: Constants.Restore.inPlaceTolerance) {
@@ -300,7 +356,10 @@ class LayoutSnapshotStore: ObservableObject {
                     continue
                 }
                 Log.snapshot.info("RESTORE: \(label) '\(name)' [score=\(assignment.score)] → \(target)")
-                run.windowManager.moveWindow(window.axWindow, toFrame: target)
+                let actual = run.windowManager.moveAndReadBack(window.axWindow, toFrame: target)
+                if let actual, !actual.isClose(to: window.frame, tolerance: Constants.Restore.inPlaceTolerance) {
+                    onRestoreMove?(window.axWindow, window.frame, actual)
+                }
                 run.moved.append((window: window.axWindow, saved: savedWindow, target: target))
                 requested += 1
             }
@@ -336,15 +395,17 @@ class LayoutSnapshotStore: ObservableObject {
             return
         }
         scheduleAfter(Constants.Timing.restoreVerifyDelay) { [weak self] in
-            guard let self, run === self.activeRestore else { return }
+            guard let self, self.canContinue(run) else { return }
             var drifted: [RestoreOutcome.Drifted] = []
             for move in run.moved {
                 var actual = run.windowManager.frame(of: move.window)
                 if let frame = actual, !frame.isClose(to: move.target, tolerance: Constants.Restore.driftTolerance) {
-                    let name = move.saved.windowTitle ?? move.saved.appName
+                    let name = move.saved.appName
                     Log.snapshot.info("RESTORE: '\(name)' drifted to \(frame); re-applying \(move.target)")
-                    run.windowManager.moveWindow(move.window, toFrame: move.target)
-                    actual = run.windowManager.frame(of: move.window)
+                    actual = run.windowManager.moveAndReadBack(move.window, toFrame: move.target)
+                    if let actual, !actual.isClose(to: frame, tolerance: Constants.Restore.inPlaceTolerance) {
+                        self.onRestoreMove?(move.window, frame, actual)
+                    }
                 }
                 if actual?.isClose(to: move.target, tolerance: Constants.Restore.driftTolerance) != true {
                     drifted.append(.init(window: move.window, saved: move.saved, frame: actual, target: move.target))
@@ -365,7 +426,8 @@ class LayoutSnapshotStore: ObservableObject {
             }
         let verified = run.placed.filter { placement in !drifted.contains { CFEqual($0.window, placement.window) } }
         let outcome = RestoreOutcome(profileKey: run.profileKey, placedCount: verified.count,
-                                     drifted: drifted, orphans: orphans, unresolved: run.pending, verified: verified)
+                                     drifted: drifted, orphans: orphans, unresolved: run.pending, verified: verified,
+                                     canceled: canceled, inactiveWindowCount: run.inactiveWindowCount)
         if canceled {
             Log.snapshot.info("RESTORE: canceled for '\(run.profileLabel)'")
         } else if outcome.isComplete {
@@ -385,17 +447,42 @@ class LayoutSnapshotStore: ObservableObject {
 
     // MARK: - History
 
+    /// Read only when History opens. Activation reads the file again because
+    /// automatic saves may have rotated it out while the user was choosing.
+    func versions(for key: String) -> [LayoutSnapshot] {
+        let current = load(profileKey: key)
+        var versions: [LayoutSnapshot] = []
+        for url in historyVersions(in: historyDirectory(for: key)).reversed() {
+            guard let (snapshot, _) = archivedVersion(at: url, key: key, current: current),
+                  !versions.contains(where: { $0.windows == snapshot.windows }) else { continue }
+            versions.append(snapshot)
+        }
+        return versions
+    }
+
+    private func archivedVersion(at url: URL, key: String, current: LayoutSnapshot?) -> (LayoutSnapshot, Data)? {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let data = try? Data(contentsOf: url),
+              let snapshot = try? decoder.decode(LayoutSnapshot.self, from: data),
+              snapshot.profileKey == key, !snapshot.windows.isEmpty, snapshot.windows != current?.windows
+        else { return nil }
+        return (snapshot, data)
+    }
+
     /// Promote the newest valid layout that differs from the active snapshot.
     /// A manual save can have already archived a copy of the active layout.
     func activatePreviousVersion(profileKey: String) throws -> Bool {
+        try activateVersion(profileKey: profileKey, selected: nil)
+    }
+
+    /// Always read from the archive again: it may have rotated since the menu opened.
+    func activateVersion(profileKey: String, selected: LayoutSnapshot?) throws -> Bool {
+        if let selected, selected.profileKey != profileKey { return false }
         let current = cache[profileKey]
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
         for version in historyVersions(in: historyDirectory(for: profileKey)).reversed() {
-            guard let data = try? Data(contentsOf: version),
-                  let snapshot = try? decoder.decode(LayoutSnapshot.self, from: data),
-                  snapshot.profileKey == profileKey, !snapshot.windows.isEmpty,
-                  snapshot.windows != current?.windows else { continue }
+            guard let (snapshot, data) = archivedVersion(at: version, key: profileKey, current: current) else { continue }
+            if let selected, snapshot.timestamp != selected.timestamp || snapshot.windows != selected.windows { continue }
 
             let stale = try archiveSnapshot(profileKey: profileKey, force: true, fallback: current)
             try write(snapshot, data: data)
@@ -412,7 +499,8 @@ class LayoutSnapshotStore: ObservableObject {
     /// once per `minArchiveInterval`; `force` archives regardless (manual saves).
     func archiveCurrentVersion(profileKey: String, force: Bool) {
         do {
-            pruneHistory(try archiveSnapshot(profileKey: profileKey, force: force))
+            pruneHistory(try archiveSnapshot(profileKey: profileKey, force: force, fallback: cache[profileKey]))
+            if force { needsLaunchArchive.remove(profileKey) }
         } catch {
             Log.snapshot.warning("Could not archive previous snapshot: \(error.localizedDescription)")
         }
@@ -428,12 +516,14 @@ class LayoutSnapshotStore: ObservableObject {
         try files.createDirectory(at: directory, withIntermediateDirectories: true)
         let versions = historyVersions(in: directory)
         let now = Date()
+        let timestamp = Self.historyFormatter.string(from: now)
+        // copyItem preserves the modification date of the old layout. The archive
+        // filename, before any optional sequence suffix, records the actual copy time.
         if !force, let newest = versions.last,
-           let date = try? newest.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-           now.timeIntervalSince(date) < Constants.SnapshotHistory.minArchiveInterval {
+           let date = Self.historyFormatter.date(from: String(newest.lastPathComponent.prefix(timestamp.count))),
+           (0..<Constants.SnapshotHistory.minArchiveInterval).contains(now.timeIntervalSince(date)) {
             return []
         }
-        let timestamp = Self.historyFormatter.string(from: now)
         var destination = directory.appendingPathComponent("\(timestamp).json")
         var sequence = 0
         while files.fileExists(atPath: destination.path) {
@@ -460,9 +550,9 @@ class LayoutSnapshotStore: ObservableObject {
             .appendingPathComponent(fileNameHash(profileKey), isDirectory: true)
     }
 
-    private func historyVersions(in directory: URL) -> [URL] {
+    func historyVersions(in directory: URL) -> [URL] {
         let files = (try? FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: [.contentModificationDateKey]
+            at: directory, includingPropertiesForKeys: nil
         )) ?? []
         // Timestamped names sort chronologically.
         return files.filter { $0.pathExtension == "json" }.sorted {
@@ -492,6 +582,7 @@ class LayoutSnapshotStore: ObservableObject {
                 cache[snapshot.profileKey] = snapshot
             }
         }
+        needsLaunchArchive = Set(cache.keys)
         savedProfileCount = cache.count
         Log.snapshot.info("Loaded \(self.cache.count) cached snapshots")
     }
@@ -555,6 +646,10 @@ private final class RestoreRun {
     let windowFilter: WindowFilter
     let completion: ((RestoreOutcome) -> Void)?
     var pending: [WindowSnapshot]
+    var topology: String?
+    var ambiguousBundles = Set<String>()
+    var inactiveWindowCount = 0
+    private var snapped: [AXUIElement] = []
     var moved: [(window: AXUIElement, saved: WindowSnapshot, target: CGRect)] = []
     private(set) var orphans: [RestoreOutcome.Orphan] = []
     private(set) var placed: [RestoreOutcome.Placement] = []
@@ -572,7 +667,14 @@ private final class RestoreRun {
     }
 
     func isCompleted(_ window: AXUIElement) -> Bool {
-        placed.contains { CFEqual($0.window, window) }
+        placed.contains { CFEqual($0.window, window) } || snapped.contains { CFEqual($0, window) }
+    }
+
+    func dropWindow(_ window: AXUIElement) {
+        snapped.append(window)
+        moved.removeAll { CFEqual($0.window, window) }
+        placed.removeAll { CFEqual($0.window, window) }
+        orphans.removeAll { CFEqual($0.window, window) }
     }
 
     func markPlaced(_ window: AXUIElement, saved: WindowSnapshot) {

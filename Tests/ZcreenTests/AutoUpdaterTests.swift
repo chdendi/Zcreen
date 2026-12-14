@@ -88,3 +88,71 @@ private final class ReleaseResponse: URLProtocol {
 
     override func stopLoading() {}
 }
+
+private final class OfflineResponse: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet)) }
+    override func stopLoading() {}
+}
+
+extension AutoUpdaterTests {
+    func testClockRollbackCannotBypassBackoffAndWakeRetriesBeforeTomorrow() throws {
+        let suite = "Zcreen.UpdateTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [OfflineResponse.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        var date = Date()
+        var elapsed = 0.0
+        defaults.set(date.timeIntervalSince1970 + 600, forKey: "lastUpdateCheck")
+        let updater = AutoUpdater(defaults: defaults, session: session, now: { date }, elapsed: { elapsed })
+        waitForCheck(updater) { self.postWake() }
+        XCTAssertNotNil(updater.errorMessage)
+        XCTAssertNil(defaults.object(forKey: "lastUpdateCheck"))
+
+        for delay in [60, 120, 240, 480, 960, 1920, 3600, 3600] {
+            date = date.addingTimeInterval(-600)
+            elapsed += Double(delay - 1)
+            postWake()
+            XCTAssertFalse(updater.isChecking)
+            elapsed += 1
+            waitForCheck(updater) { self.postWake() }
+        }
+        waitForCheck(updater) { updater.checkForUpdates() }
+    }
+
+    func testUpdateBadgeSurvivesRestartAndClearsAfterInstallation() throws {
+        let suite = "Zcreen.UpdateTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let session = makeSession()
+        defer { session.invalidateAndCancel() }
+        let date = Date()
+        let initial = AutoUpdater(autoCheckOnLaunch: false, defaults: defaults, session: session,
+                                  now: { date }, currentVersion: "1.2.5")
+        waitForCheck(initial) { initial.checkForUpdates() }
+        let restarted = AutoUpdater(defaults: defaults, session: session,
+                                    now: { date.addingTimeInterval(3600) }, currentVersion: "1.2.5")
+        postWake()
+        XCTAssertFalse(restarted.isChecking)
+        XCTAssertTrue(restarted.updateAvailable)
+        XCTAssertEqual(restarted.releaseURL?.absoluteString, "https://example.com/release")
+        let installed = AutoUpdater(autoCheckOnLaunch: false, defaults: defaults, session: session,
+                                    currentVersion: "99.0.0")
+        XCTAssertFalse(installed.updateAvailable)
+        XCTAssertNil(defaults.object(forKey: "pendingStableUpdate"))
+        waitForCheck(installed) { installed.checkForUpdates() }
+        XCTAssertTrue(installed.upToDate)
+    }
+
+    func testOnlyThreeNumericComponentsAreStableVersions() throws {
+        for value in ["1.3.0-beta", "1.x.6", "1.2", "1..2", "1.2.3.", "+1.2.3", "1.2.03", "1.2.3\n",
+                      "1.2.3.4", "1.2.9999999999999999999999"] {
+            XCTAssertNil(ReleaseVersion(value), value)
+        }
+        XCTAssertGreaterThan(try XCTUnwrap(ReleaseVersion("1.10.0")), try XCTUnwrap(ReleaseVersion("1.9.9")))
+    }
+}

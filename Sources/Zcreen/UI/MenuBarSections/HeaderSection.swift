@@ -44,7 +44,12 @@ struct HeaderSection: View {
                         .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .disabled(snapshotStore.snapshotFileURL(for: screenDetector.profileKey) == nil)
                     .help("Open saved layout file")
+                    if let date = snapshotStore.savedTimestamp(for: screenDetector.profileKey) {
+                        Text("Saved \(date.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
                 }
 
                 Spacer()

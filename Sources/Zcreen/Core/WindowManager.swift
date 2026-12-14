@@ -7,8 +7,23 @@ class WindowManager {
     /// app does not stall every enumeration on the main thread.
     private var unresponsiveUntil: [pid_t: Date] = [:]
 
-    init(screenFramesProvider: @escaping () -> [CGRect] = { NSScreen.screens.map(\.frame) }) {
+    struct AXAccess {
+        var read: (AXUIElement, CFString) -> (AXError, CFTypeRef?) = { element, key in
+            var value: CFTypeRef?
+            let error = AXUIElementCopyAttributeValue(element, key, &value)
+            return (error, value)
+        }
+        var write: (AXUIElement, CFString, CFTypeRef) -> AXError = AXUIElementSetAttributeValue
+    }
+
+    private let ax: AXAccess
+    /// Restrict automatic inventory only. Explicit manual Snap and Undo still address their window.
+    var excludedApps: () -> [AppMatcher] = { [] }
+
+    init(screenFramesProvider: @escaping () -> [CGRect] = { NSScreen.screens.map(\.frame) },
+         ax: AXAccess = AXAccess()) {
         self.screenFramesProvider = screenFramesProvider
+        self.ax = ax
     }
 
     struct WindowInfo {
@@ -24,7 +39,7 @@ class WindowManager {
     }
 
     struct Inventory {
-        let windows: [WindowInfo]
+        var windows: [WindowInfo]
         var incompleteBundleIds: Set<String> = []
     }
 
@@ -50,67 +65,94 @@ class WindowManager {
         unresponsiveUntil = unresponsiveUntil.filter { $0.value > now }
 
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && include(app) {
-            let pid = app.processIdentifier
-            let bundleId = app.bundleIdentifier
-            guard unresponsiveUntil[pid] == nil else {
-                incompleteBundleIds.insert(bundleId ?? "")
-                continue
-            }
-            let appName = app.localizedName ?? "Unknown"
-
-            let appElement = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appElement, Constants.Accessibility.messagingTimeout)
-            var windowsRef: CFTypeRef?
-            let err = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
-            guard err == .success, let windows = windowsRef as? [AXUIElement] else {
-                incompleteBundleIds.insert(bundleId ?? "")
-                if err == .cannotComplete { markUnresponsive(pid: pid, appName: appName) }
-                continue
-            }
-
-            for window in windows {
-                // The timeout is stored on this element, so later moves of the window inherit it.
-                AXUIElementSetMessagingTimeout(window, Constants.Accessibility.messagingTimeout)
-                let (frame, frameError) = readWindowFrame(window)
-                guard let frame else {
-                    incompleteBundleIds.insert(bundleId ?? "")
-                    if frameError == .cannotComplete {
-                        markUnresponsive(pid: pid, appName: appName)
-                        break
-                    }
-                    continue
-                }
-                let title = getWindowTitle(window)
-                let role = getStringAttribute(window, attribute: kAXRoleAttribute as CFString)
-                let subrole = getStringAttribute(window, attribute: kAXSubroleAttribute as CFString)
-                let isMinimized = getBoolAttribute(window, attribute: kAXMinimizedAttribute as CFString) ?? false
-                result.append(WindowInfo(
-                    pid: pid,
-                    bundleId: bundleId,
-                    appName: appName,
-                    title: title,
-                    role: role,
-                    subrole: subrole,
-                    isMinimized: isMinimized,
-                    frame: frame,
-                    axWindow: window
-                ))
-            }
+            let inventory = inventoryForApplication(pid: app.processIdentifier, bundleId: app.bundleIdentifier,
+                                                    appName: app.localizedName ?? "Unknown")
+            result += inventory.windows
+            incompleteBundleIds.formUnion(inventory.incompleteBundleIds)
         }
-
         return Inventory(windows: result, incompleteBundleIds: incompleteBundleIds)
     }
 
-    private func markUnresponsive(pid: pid_t, appName: String) {
-        unresponsiveUntil[pid] = Date().addingTimeInterval(Constants.Accessibility.unresponsiveBackoff)
-        Log.window.warning(
-            "AX timed out for \(appName) (pid \(pid)); skipping it for \(Int(Constants.Accessibility.unresponsiveBackoff))s"
-        )
+    func inventoryForApplication(pid: pid_t, bundleId: String?, appName: String) -> Inventory {
+        var result = Inventory(windows: [])
+        if excludedApps().contains(where: { $0.matches(bundleId: bundleId, appName: appName) }) { return result }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, Constants.Accessibility.messagingTimeout)
+        guard let windows = (try? read(app, kAXWindowsAttribute, pid: pid)) as? [AXUIElement] else {
+            result.incompleteBundleIds.insert(bundleId ?? "")
+            return result
+        }
+        for window in windows {
+            AXUIElementSetMessagingTimeout(window, Constants.Accessibility.messagingTimeout)
+            do {
+                let frame = try readFrame(window, pid: pid)
+                // Missing optional metadata is normal. Failed messaging must not turn a
+                // dialog or minimized window into a valid, fully captured one.
+                let title = try read(window, kAXTitleAttribute, pid: pid) as? String
+                let role = try read(window, kAXRoleAttribute, pid: pid) as? String
+                let subrole = try read(window, kAXSubroleAttribute, pid: pid) as? String
+                let minimized = try read(window, kAXMinimizedAttribute, pid: pid) as? Bool
+                result.windows.append(WindowInfo(pid: pid, bundleId: bundleId, appName: appName,
+                    title: title, role: role, subrole: subrole, isMinimized: minimized ?? false,
+                    frame: frame, axWindow: window))
+            } catch {
+                result.incompleteBundleIds.insert(bundleId ?? "")
+                if isBackingOff(pid) { break }
+            }
+        }
+        return result
     }
 
-    /// Current frame of a window in Accessibility coordinates, or nil when it cannot be read.
+    func isBackingOff(_ pid: pid_t) -> Bool {
+        guard let deadline = unresponsiveUntil[pid] else { return false }
+        return deadline > Date()
+    }
+
+    private func noteTimeout(pid: pid_t) {
+        unresponsiveUntil[pid] = Date().addingTimeInterval(Constants.Accessibility.unresponsiveBackoff)
+        Log.window.warning("AX timed out for pid \(pid); skipping it for \(Int(Constants.Accessibility.unresponsiveBackoff))s")
+    }
+
+    private enum ReadError: Error { case unavailable }
+
+    func read(_ element: AXUIElement, _ key: String, pid: pid_t) throws -> CFTypeRef? {
+        guard !isBackingOff(pid) else { throw ReadError.unavailable }
+        let (error, value) = ax.read(element, key as CFString)
+        switch error {
+        case .success: return value
+        case .attributeUnsupported, .noValue, .notImplemented: return nil
+        default:
+            if error == .cannotComplete { noteTimeout(pid: pid) }
+            throw ReadError.unavailable
+        }
+    }
+
+    private func readFrame(_ window: AXUIElement, pid: pid_t) throws -> CGRect {
+        var position = CGPoint.zero
+        var size = CGSize.zero
+        guard let point = try read(window, kAXPositionAttribute, pid: pid),
+              CFGetTypeID(point) == AXValueGetTypeID(),
+              AXValueGetValue(point as! AXValue, .cgPoint, &position),
+              let dimensions = try read(window, kAXSizeAttribute, pid: pid),
+              CFGetTypeID(dimensions) == AXValueGetTypeID(),
+              AXValueGetValue(dimensions as! AXValue, .cgSize, &size)
+        else { throw ReadError.unavailable }
+        return CGRect(origin: position, size: size)
+    }
+
     func frame(of window: AXUIElement) -> CGRect? {
-        readWindowFrame(window).frame
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(window, &pid) == .success else { return nil }
+        return try? readFrame(window, pid: pid)
+    }
+
+    /// Undo addresses an existing AX element directly, so it bypasses inventory filters.
+    /// If the window has closed, is minimized or cannot be queried, leave it alone.
+    func isAvailableForUndo(_ window: AXUIElement) -> Bool {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(window, &pid) == .success, pid > 0,
+              let minimized = try? read(window, kAXMinimizedAttribute, pid: pid) as? Bool else { return false }
+        return !minimized
     }
 
     func getWindows(bundleId: String) -> [WindowInfo] {
@@ -130,105 +172,112 @@ class WindowManager {
         getWindows(bundleId: bundleId).filter(filter.allows(window:))
     }
 
-    @discardableResult
-    func moveWindow(_ window: AXUIElement, to point: CGPoint) -> AXError {
-        var position = point
-        let positionValue = AXValueCreate(.cgPoint, &position)!
-        let err = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, positionValue)
-        if err != .success {
-            Log.window.warning("AX setPosition(\(point.x), \(point.y)) failed: \(err.rawValue)")
-        }
-        return err
+    enum Placement: Equatable {
+        case placed(CGRect)
+        case constrained(CGRect)
+        case failed
+        case unconfirmed
     }
 
-    @discardableResult
-    func resizeWindow(_ window: AXUIElement, to size: CGSize) -> AXError {
-        var sz = size
-        let sizeValue = AXValueCreate(.cgSize, &sz)!
-        let err = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
-        if err != .success {
-            Log.window.warning("AX setSize(\(size.width), \(size.height)) failed: \(err.rawValue)")
-        }
-        return err
+    /// Record the observed result, including a constrained size, never the requested frame.
+    /// A timed-out operation already placed this PID in backoff, so frame(of:) won't retry it.
+    func moveAndReadBack(_ window: AXUIElement, toFrame frame: CGRect) -> CGRect? {
+        moveWindow(window, toFrame: frame)
+        return self.frame(of: window)
     }
 
-    /// 恢复与规则路径使用的入口；测试替身覆盖这个方法记录移动。
     func moveWindow(_ window: AXUIElement, toFrame frame: CGRect) {
         moveWindow(window, toFrame: frame, constrainedTo: nil)
     }
 
-    /// 多段式 set：size → position → size → position；末尾留 setPosition，避免某些 app
-    /// 在收到 resize 通知后内部 layout 把 position attribute 又 reset 回去。
-    /// 第一轮后如果实际 frame 偏差仍 >5pt，做一次反向兜底（position → size → position）。
     func moveWindow(_ window: AXUIElement, toFrame frame: CGRect, constrainedTo bounds: CGRect?) {
-        let originalFrame = getWindowFrame(window)
-        var aborted = false
+        _ = placeWindow(window, toFrame: frame, constrainedTo: bounds)
+    }
 
-        withEnhancedUserInterfaceDisabled(for: window) {
-            // Pass 1: size-first，收尾 position。首个调用就超时说明 app 无响应，
-            // 后续每次 set 都会再等一个超时，直接放弃这个窗口。
-            if resizeWindow(window, to: frame.size) == .cannotComplete {
-                Log.window.warning("moveWindow aborted [\(appDescription(for: window))]: app did not respond")
-                aborted = true
-                return
-            }
-            moveWindow(window, to: frame.origin)
-            resizeWindow(window, to: frame.size)
-            moveWindow(window, to: frame.origin)
+    /// A successful AX write is only a request. Snap and Undo act on the read-back.
+    func placeWindow(_ window: AXUIElement, toFrame frame: CGRect, constrainedTo bounds: CGRect? = nil) -> Placement {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(window, &pid) == .success, pid > 0, !isBackingOff(pid),
+              frame.width > 0, frame.height > 0,
+              [frame.minX, frame.minY, frame.width, frame.height].allSatisfy(\.isFinite)
+        else { return .failed }
 
-            // 校验中间状态，如有明显偏差就以 position-first 的顺序再来一次
-            if let mid = getWindowFrame(window) {
-                let needsRetry = max(
-                    abs(mid.origin.x - frame.origin.x),
-                    abs(mid.origin.y - frame.origin.y),
-                    abs(mid.width - frame.width),
-                    abs(mid.height - frame.height)
-                ) > 5
-                if needsRetry {
-                    moveWindow(window, to: frame.origin)
-                    resizeWindow(window, to: frame.size)
-                    moveWindow(window, to: frame.origin)
-                }
-            }
-
-            // Grid 对齐 app（Ghostty / iTerm 等终端按字符尺寸对齐，部分 IDE 同理）
-            // 会拒绝 setSize 到任意像素尺寸，size 改不动 → setPosition 的目标 y 又
-            // 因实际 size 撑不下被边界 clamp，最后变成"贴边"而不是"居中"。
-            // 兜底策略：如果实际 size 跟 target 差 >5pt，就用实际 size 尽量居中到
-            // target frame；Snap Bar 传入屏幕可见区域时，避免 Xcode 这类最小尺寸较大的
-            // 窗口为了居中而越出屏幕边缘。
-            if let actual = getWindowFrame(window) {
-                let sizeDiff = max(abs(actual.width - frame.width), abs(actual.height - frame.height))
-                if sizeDiff > 5 {
-                    let centeredOrigin = Self.fallbackOrigin(
-                        actualSize: actual.size,
-                        targetFrame: frame,
-                        bounds: bounds
-                    )
-                    if abs(centeredOrigin.x - actual.origin.x) > 1 || abs(centeredOrigin.y - actual.origin.y) > 1 {
-                        moveWindow(window, to: centeredOrigin)
-                    }
-                }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, Constants.Accessibility.messagingTimeout)
+        let enhanced = "AXEnhancedUserInterface"
+        var restoreEnhanced = false
+        defer {
+            // Even after a timeout, undo our temporary change to the app's accessibility mode.
+            if restoreEnhanced {
+                let error = ax.write(app, enhanced as CFString, kCFBooleanTrue)
+                if error == .cannotComplete { noteTimeout(pid: pid) }
+                if error != .success { Log.window.warning("Could not restore AX enhanced UI for pid \(pid)") }
             }
         }
 
-        // 最终校验，如果偏差仍 >10pt 记一条 warning 便于复盘
-        if !aborted, let actual = getWindowFrame(window) {
-            let dx = abs(actual.origin.x - frame.origin.x)
-            let dy = abs(actual.origin.y - frame.origin.y)
-            let dw = abs(actual.width - frame.width)
-            let dh = abs(actual.height - frame.height)
-            if max(dx, dy, dw, dh) > 10 {
-                let from = originalFrame.map { "(\($0.origin.x), \($0.origin.y), \($0.width), \($0.height))" } ?? "?"
-                let appLabel = appDescription(for: window)
-                Log.window.warning(
-                    "moveWindow drift [\(appLabel)]: "
-                    + "from \(from) "
-                    + "target (\(frame.origin.x), \(frame.origin.y), \(frame.width), \(frame.height)) "
-                    + "actual (\(actual.origin.x), \(actual.origin.y), \(actual.width), \(actual.height)) "
-                    + "drift dx=\(dx) dy=\(dy) dw=\(dw) dh=\(dh)"
-                )
+        var wrotePosition = false
+        func write(_ key: String, _ value: AXValue?) throws {
+            guard let value else { throw ReadError.unavailable }
+            let error = ax.write(window, key as CFString, value)
+            if error == .success {
+                if key == kAXPositionAttribute { wrotePosition = true }
+                return
             }
+            if error == .cannotComplete { noteTimeout(pid: pid) }
+            // Fixed-size windows may still move. A failed position write isn't recoverable.
+            if key == kAXSizeAttribute, error == .attributeUnsupported || error == .failure { return }
+            throw ReadError.unavailable
+        }
+        func position(_ point: CGPoint) throws {
+            var point = point
+            try write(kAXPositionAttribute, AXValueCreate(.cgPoint, &point))
+        }
+        func resize() throws {
+            var size = frame.size
+            try write(kAXSizeAttribute, AXValueCreate(.cgSize, &size))
+        }
+
+        do {
+            // Some applications reject this optional, nonstandard attribute altogether.
+            let enhancedUI = try? read(app, enhanced, pid: pid)
+            guard !isBackingOff(pid) else { return .failed }
+            if (enhancedUI as? Bool) == true {
+                let error = ax.write(app, enhanced as CFString, kCFBooleanFalse)
+                if error == .cannotComplete {
+                    noteTimeout(pid: pid)
+                    return .failed
+                }
+                restoreEnhanced = error == .success
+            }
+
+            // Some apps reset position on resize. End each pass with position and only
+            // repeat when the previous read-back still deviates from the target.
+            try resize()
+            try position(frame.origin)
+            var actual = try readFrame(window, pid: pid)
+            if !actual.isClose(to: frame, tolerance: 5) {
+                try position(frame.origin)
+                try resize()
+                try position(frame.origin)
+                actual = try readFrame(window, pid: pid)
+            }
+            if actual.isClose(to: frame, tolerance: 5) { return .placed(actual) }
+
+            if max(abs(actual.width - frame.width), abs(actual.height - frame.height)) > 5 {
+                // Terminal grids and minimum sizes can make the requested size impossible.
+                let origin = Self.fallbackOrigin(actualSize: actual.size, targetFrame: frame, bounds: bounds)
+                let fallback = CGRect(origin: origin, size: actual.size)
+                if !actual.isClose(to: fallback, tolerance: 1) {
+                    try position(origin)
+                    actual = try readFrame(window, pid: pid)
+                }
+                if actual.isClose(to: fallback, tolerance: 5) { return .constrained(actual) }
+            }
+            Log.window.warning("Window placement drift for pid \(pid), target \(frame), actual \(actual)")
+            return .failed
+        } catch {
+            Log.window.warning("Could not confirm window placement for pid \(pid)")
+            return wrotePosition ? .unconfirmed : .failed
         }
     }
 
@@ -255,121 +304,37 @@ class WindowManager {
         return Swift.min(Swift.max(origin, lowerBound), maxOrigin)
     }
 
-    /// 一些 app（Office、部分自渲染 app、终端等）会注入 enhanced UI 包装层，
-    /// 拦截 / 改写 setSize/setPosition。临时把 app 的 AXEnhancedUserInterface 设为 false
-    /// 可绕过包装层。Rectangle / yabai / Magnet 等通用做法。
-    /// 私有 attribute 名 "AXEnhancedUserInterface"。无副作用：操作完恢复原值。
-    private func withEnhancedUserInterfaceDisabled(for window: AXUIElement, _ work: () -> Void) {
-        var pid: pid_t = 0
-        AXUIElementGetPid(window, &pid)
-        guard pid > 0 else { work(); return }
-        let app = AXUIElementCreateApplication(pid)
-        let attr = "AXEnhancedUserInterface" as CFString
-
-        var originalRef: CFTypeRef?
-        let readErr = AXUIElementCopyAttributeValue(app, attr, &originalRef)
-        let wasEnabled: Bool
-        if readErr == .success,
-           let cf = originalRef,
-           CFGetTypeID(cf) == CFBooleanGetTypeID() {
-            wasEnabled = CFBooleanGetValue((cf as! CFBoolean))
-        } else {
-            wasEnabled = false
-        }
-
-        if wasEnabled {
-            AXUIElementSetAttributeValue(app, attr, kCFBooleanFalse)
-        }
-        work()
-        if wasEnabled {
-            AXUIElementSetAttributeValue(app, attr, kCFBooleanTrue)
-        }
-    }
-
-    /// 取一段简洁的 app + 标题描述用于日志，便于定位是哪个 app 在抗拒 set frame。
-    private func appDescription(for window: AXUIElement) -> String {
-        var pid: pid_t = 0
-        AXUIElementGetPid(window, &pid)
-        let appName = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "pid=\(pid)"
-        let title = getWindowTitle(window).map { String($0.prefix(40)) } ?? "?"
-        return "\(appName) — \(title)"
-    }
-
     func moveWindowToScreen(_ window: AXUIElement, currentFrame: CGRect, targetScreen: ScreenInfo) {
         let screenFrames = screenFramesProvider()
         guard let mainScreenFrame = CoordinateConverter.mainScreenFrame(from: screenFrames),
               let targetFrame = CoordinateConverter.accessibilityScreenFrame(for: targetScreen.frame, screenFrames: screenFrames)
-        else {
-            moveWindow(window, toFrame: currentFrame)
-            return
-        }
+        else { return }
 
         let currentCenter = CGPoint(x: currentFrame.midX, y: currentFrame.midY)
-        let sourceFrame = screenFrames.compactMap { screenFrame -> CGRect? in
-            let accessibilityFrame = CoordinateConverter.nsToAccessibility(screenFrame, mainScreenFrame: mainScreenFrame)
-            return accessibilityFrame.contains(currentCenter) ? accessibilityFrame : nil
-        }.first ?? CoordinateConverter.nsToAccessibility(mainScreenFrame, mainScreenFrame: mainScreenFrame)
+        let sourceFrame = screenFrames.map {
+            CoordinateConverter.nsToAccessibility($0, mainScreenFrame: mainScreenFrame)
+        }.first { $0.contains(currentCenter) } ?? CoordinateConverter.nsToAccessibility(mainScreenFrame, mainScreenFrame: mainScreenFrame)
+        guard sourceFrame.width > 0, sourceFrame.height > 0 else { return }
 
-        // Calculate relative position (0..1)
-        let relX = (currentFrame.origin.x - sourceFrame.origin.x) / sourceFrame.width
-        let relY = (currentFrame.origin.y - sourceFrame.origin.y) / sourceFrame.height
-        let relW = currentFrame.width / sourceFrame.width
-        let relH = currentFrame.height / sourceFrame.height
-
-        // Map to target screen
-        let newX = targetFrame.origin.x + relX * targetFrame.width
-        let newY = targetFrame.origin.y + relY * targetFrame.height
-        let newW = min(relW * targetFrame.width, targetFrame.width)
-        let newH = min(relH * targetFrame.height, targetFrame.height)
-
-        let newFrame = CGRect(x: newX, y: newY, width: newW, height: newH)
-        moveWindow(window, toFrame: newFrame)
-        Log.window.info("Moved window to screen \(targetScreen.name) at \(newFrame.debugDescription)")
-    }
-
-    // MARK: - Private
-
-    private func getWindowFrame(_ window: AXUIElement) -> CGRect? {
-        readWindowFrame(window).frame
-    }
-
-    private func readWindowFrame(_ window: AXUIElement) -> (frame: CGRect?, error: AXError) {
-        var positionRef: CFTypeRef?
-        var sizeRef: CFTypeRef?
-
-        let positionError = AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &positionRef)
-        guard positionError == .success else { return (nil, positionError) }
-        let sizeError = AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeRef)
-        guard sizeError == .success,
-              let positionValue = positionRef, CFGetTypeID(positionValue) == AXValueGetTypeID(),
-              let sizeValue = sizeRef, CFGetTypeID(sizeValue) == AXValueGetTypeID()
-        else { return (nil, sizeError) }
-
-        var position = CGPoint.zero
-        var size = CGSize.zero
-        AXValueGetValue(positionValue as! AXValue, .cgPoint, &position)
-        AXValueGetValue(sizeValue as! AXValue, .cgSize, &size)
-
-        return (CGRect(origin: position, size: size), .success)
-    }
-
-    private func getWindowTitle(_ window: AXUIElement) -> String? {
-        getStringAttribute(window, attribute: kAXTitleAttribute as CFString)
-    }
-
-    private func getStringAttribute(_ window: AXUIElement, attribute: CFString) -> String? {
-        var titleRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, attribute, &titleRef) == .success else {
-            return nil
+        let live = NSScreen.screens.first {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == targetScreen.displayID
+                && $0.frame == targetScreen.frame
         }
-        return titleRef as? String
+        let bounds = live.map {
+            CoordinateConverter.nsToAccessibility($0.visibleFrame, mainScreenFrame: mainScreenFrame)
+        } ?? targetFrame
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let target = Self.frameForTransfer(currentFrame, from: sourceFrame, to: bounds)
+        moveWindow(window, toFrame: target, constrainedTo: bounds)
     }
 
-    private func getBoolAttribute(_ window: AXUIElement, attribute: CFString) -> Bool? {
-        var valueRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, attribute, &valueRef) == .success else {
-            return nil
-        }
-        return valueRef as? Bool
+    static func frameForTransfer(_ current: CGRect, from source: CGRect, to target: CGRect) -> CGRect {
+        let width = min(current.width, target.width)
+        let height = min(current.height, target.height)
+        let x = target.minX + (current.minX - source.minX) / source.width * target.width
+        let y = target.minY + (current.minY - source.minY) / source.height * target.height
+        return CGRect(x: clampedOrigin(x, length: width, lowerBound: target.minX, upperBound: target.maxX),
+                      y: clampedOrigin(y, length: height, lowerBound: target.minY, upperBound: target.maxY),
+                      width: width, height: height)
     }
 }

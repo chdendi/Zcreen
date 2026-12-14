@@ -5,11 +5,11 @@ struct UpdateBanner: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if updater.isDownloading {
+            if let status = updater.installStatus {
                 HStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.small)
-                    Text("Installing update...")
+                    Text(status)
                         .font(.system(size: 11))
                     Spacer()
                 }
@@ -26,7 +26,7 @@ struct UpdateBanner: View {
 
                     Spacer()
 
-                    if updater.downloadURL != nil {
+                    if updater.downloadURL != nil && updater.supportsInstallation {
                         Button { updater.downloadAndInstall() } label: {
                             Text("Update")
                                 .font(.system(size: 10, weight: .medium))
@@ -38,6 +38,9 @@ struct UpdateBanner: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(updater.isChecking)
+                    } else {
+                        Button("Download") { updater.openReleasePage() }
+                            .controlSize(.small)
                     }
 
                     Button { updater.openReleasePage() } label: {
@@ -46,6 +49,7 @@ struct UpdateBanner: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .help("View release notes")
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)

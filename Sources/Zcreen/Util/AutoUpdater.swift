@@ -1,38 +1,65 @@
 import Cocoa
 
-/// Checks GitHub Releases for new versions. Can download and install updates automatically.
+/// Checks the stable release channel. Cached metadata is for display only.
 final class AutoUpdater: ObservableObject {
     @Published private(set) var updateAvailable = false
     @Published private(set) var latestVersion = ""
     @Published private(set) var isChecking = false
-    @Published private(set) var isDownloading = false
+    @Published private(set) var installStatus: String?
     @Published private(set) var errorMessage: String?
+    @Published private(set) var upToDate = false
 
+    var isDownloading: Bool { installStatus != nil }
     private(set) var releaseURL: URL?
     private(set) var downloadURL: URL?
+    private(set) lazy var supportsInstallation = UpdateInstaller.hasSigningTeam(Bundle.main.bundleURL)
 
     private let currentVersion: String
     private let automaticChecksEnabled: Bool
     private let defaults: UserDefaults
     private let session: URLSession
     private let now: () -> Date
-    private var lastAttemptAt: Date?
+    private let elapsed: () -> TimeInterval
+    private var retryAt: TimeInterval?
+    private var retryDelay: TimeInterval = 60
     private var checkTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
 
     private static let repoAPI = URL(string: "https://api.github.com/repos/chdendi/Zcreen/releases/latest")!
     private static let lastCheckKey = "lastUpdateCheck"
+    private static let cachedReleaseKey = "pendingStableUpdate"
     private static let checkInterval: TimeInterval = 24 * 3600
     private static let launchDelay: TimeInterval = 10
 
     init(autoCheckOnLaunch: Bool = true, defaults: UserDefaults = .standard,
-         session: URLSession = .shared, now: @escaping () -> Date = Date.init) {
-        currentVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+         session: URLSession = .shared, now: (() -> Date)? = nil,
+         elapsed: (() -> TimeInterval)? = nil,
+         currentVersion: String = Bundle.main.bundleURL.pathExtension == "app"
+            ? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "") : "0.0.0") {
+        self.currentVersion = currentVersion
         automaticChecksEnabled = autoCheckOnLaunch
         self.defaults = defaults
         self.session = session
-        self.now = now
+        self.now = now ?? Date.init
+        // ContinuousClock includes sleep and is independent of wall-clock adjustments.
+        // Tests may drive both clocks with one injected date or advance them separately.
+        let origin = ContinuousClock.now
+        self.elapsed = elapsed ?? {
+            if let now { return now().timeIntervalSince1970 }
+            let duration = origin.duration(to: .now).components
+            return Double(duration.seconds) + Double(duration.attoseconds) / 1e18
+        }
+
+        if let data = defaults.data(forKey: Self.cachedReleaseKey),
+           let cached = try? JSONDecoder().decode(GitHubRelease.self, from: data) {
+            showRelease(cached)
+        }
+
         if autoCheckOnLaunch {
+            if CommandLine.arguments.contains("--zcreen-update-failed") {
+                errorMessage = "Update failed. The previous version was restored."
+            }
+            UpdateInstaller.confirmLaunchIfRequested(version: currentVersion)
             scheduleAutomaticCheck(after: Self.launchDelay)
             wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
@@ -45,10 +72,8 @@ final class AutoUpdater: ObservableObject {
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
     }
 
-    // MARK: - Public
-
     func checkForUpdates() {
-        performCheck()
+        performCheck(manual: true)
     }
 
     func openReleasePage() {
@@ -57,52 +82,25 @@ final class AutoUpdater: ObservableObject {
     }
 
     func downloadAndInstall() {
-        // Only works when running from a .app bundle
-        guard Bundle.main.bundleURL.pathExtension == "app" else {
-            Log.general.warning("Auto-update: not running from .app bundle, opening release page instead")
-            openReleasePage()
-            return
-        }
-        guard let downloadURL, !isDownloading, !isChecking else { return }
-        isDownloading = true
-        errorMessage = nil
-
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ZcreenUpdate-\(UUID().uuidString)")
-        do {
-            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        } catch {
-            failUpdate(error.localizedDescription)
-            return
-        }
-
-        session.downloadTask(with: downloadURL) { [weak self] fileURL, response, error in
-            guard let self else { try? FileManager.default.removeItem(at: tempDir); return }
-            guard let fileURL, error == nil, let response = response as? HTTPURLResponse,
-                  (200..<300).contains(response.statusCode) else {
-                try? FileManager.default.removeItem(at: tempDir)
-                self.failUpdate(error?.localizedDescription ?? "Download request failed. Please retry.")
-                return
-            }
-            self.installFromZip(fileURL, tempDir: tempDir)
-        }.resume()
+        guard supportsInstallation else { openReleasePage(); return }
+        guard updateAvailable, downloadURL != nil else { return }
+        // Never use persisted download URLs. Reconfirm availability and the user's chosen version.
+        performCheck(manual: true, installing: latestVersion)
     }
 
-    // MARK: - Private: check
-
-    private var nextCheckDate: Date {
-        let lastSuccess = Date(timeIntervalSince1970: defaults.double(forKey: Self.lastCheckKey))
-        let lastCheck = max(lastSuccess, lastAttemptAt ?? .distantPast)
-        let currentDate = now()
-        // A clock adjustment should not postpone checks until a future saved timestamp.
-        return lastCheck > currentDate ? currentDate : lastCheck.addingTimeInterval(Self.checkInterval)
+    private var secondsUntilCheck: TimeInterval {
+        let saved = defaults.double(forKey: Self.lastCheckKey)
+        let age = now().timeIntervalSince1970 - saved
+        if age < 0 { defaults.removeObject(forKey: Self.lastCheckKey) }
+        if let retryAt { return max(0, retryAt - elapsed()) }
+        guard saved > 0, age >= 0 else { return 0 }
+        return max(0, Self.checkInterval - age)
     }
 
     private func scheduleAutomaticCheck(after minimumDelay: TimeInterval = 0) {
-        guard automaticChecksEnabled else { return }
+        guard automaticChecksEnabled, !isDownloading else { return }
         checkTimer?.invalidate()
-        let timer = Timer(fire: max(nextCheckDate, now().addingTimeInterval(minimumDelay)),
-                          interval: 0, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: max(secondsUntilCheck, minimumDelay), repeats: false) { [weak self] _ in
             self?.checkIfNeeded()
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -110,22 +108,16 @@ final class AutoUpdater: ObservableObject {
     }
 
     private func checkIfNeeded() {
-        // Completion of an in-flight check or failed installation schedules the next check.
         guard !isChecking, !isDownloading else { return }
-        let due = nextCheckDate
-        if now() >= due {
-            performCheck()
-        } else {
-            scheduleAutomaticCheck()
-        }
+        if secondsUntilCheck == 0 { performCheck() } else { scheduleAutomaticCheck() }
     }
 
-    private func performCheck() {
+    private func performCheck(manual: Bool = false, installing version: String? = nil) {
         guard !isChecking, !isDownloading else { return }
         checkTimer?.invalidate()
         checkTimer = nil
-        lastAttemptAt = now()
         isChecking = true
+        upToDate = false
         errorMessage = nil
 
         var request = URLRequest(url: Self.repoAPI)
@@ -135,114 +127,109 @@ final class AutoUpdater: ObservableObject {
         session.dataTask(with: request) { [weak self] data, response, error in
             DispatchQueue.main.async {
                 guard let self else { return }
-                defer { self.scheduleAutomaticCheck() }
-                self.isChecking = false
+                defer {
+                    self.isChecking = false
+                    self.scheduleAutomaticCheck()
+                }
                 guard let data, error == nil, let response = response as? HTTPURLResponse,
                       response.statusCode == 200,
-                      let release = try? JSONDecoder().decode(GitHubRelease.self, from: data) else {
+                      let release = try? JSONDecoder().decode(GitHubRelease.self, from: data),
+                      release.stableVersion != nil, ReleaseVersion(self.currentVersion) != nil else {
+                    self.retryAt = self.elapsed() + self.retryDelay
+                    self.retryDelay = min(3600, self.retryDelay * 2)
                     self.errorMessage = "Could not check for updates. Please retry."
                     return
                 }
+                self.retryAt = nil
+                self.retryDelay = 60
                 self.defaults.set(self.now().timeIntervalSince1970, forKey: Self.lastCheckKey)
-
-                let remote = release.tagName.hasPrefix("v")
-                    ? String(release.tagName.dropFirst())
-                    : release.tagName
-
-                if self.isNewer(remote, than: self.currentVersion) {
-                    self.updateAvailable = true
-                    self.latestVersion = remote
-                    self.releaseURL = URL(string: release.htmlURL)
-                    self.downloadURL = release.assets
-                        .first { $0.name == "Zcreen-v\(remote).zip" }
-                        .flatMap { URL(string: $0.browserDownloadURL) }
-                    Log.general.info("Update available: \(self.currentVersion) → \(remote)")
-                } else {
-                    self.updateAvailable = false
-                    self.latestVersion = ""
-                    self.downloadURL = nil
-                    self.releaseURL = nil
-                    Log.general.info("Up to date: \(self.currentVersion)")
+                self.showRelease(release)
+                if !self.updateAvailable {
+                    self.upToDate = manual
+                } else if let version {
+                    guard version == self.latestVersion, let url = self.downloadURL else {
+                        self.errorMessage = "The release changed. Review the latest version before updating."
+                        return
+                    }
+                    self.download(url, version: version)
                 }
             }
         }.resume()
     }
 
-    // MARK: - Private: install
+    private func showRelease(_ release: GitHubRelease) {
+        guard let remote = release.stableVersion, let current = ReleaseVersion(currentVersion),
+              remote > current else {
+            updateAvailable = false
+            latestVersion = ""
+            downloadURL = nil
+            releaseURL = nil
+            defaults.removeObject(forKey: Self.cachedReleaseKey)
+            return
+        }
+        latestVersion = remote.string
+        releaseURL = release.page
+        downloadURL = release.assets.first { $0.name == "Zcreen-v\(remote.string).zip" }
+            .flatMap { URL(string: $0.browserDownloadURL) }
+            .flatMap { $0.scheme == "https" ? $0 : nil }
+        updateAvailable = true
+        defaults.set(try? JSONEncoder().encode(release), forKey: Self.cachedReleaseKey)
+    }
 
-    private func installFromZip(_ zipFileURL: URL, tempDir: URL) {
-        do {
-            let extractionDirectory = tempDir.appendingPathComponent("Extracted", isDirectory: true)
-            let newApp = try UpdateInstaller.extractApp(from: zipFileURL, into: extractionDirectory)
-            let currentApp = Bundle.main.bundleURL
-            let pid = ProcessInfo.processInfo.processIdentifier
-
-            let prepared = try UpdateInstaller().prepare(newApp: newApp, currentApp: currentApp)
-            let scriptURL = tempDir.appendingPathComponent("zcreen_update.sh")
-            let ready = tempDir.appendingPathComponent("ready")
-            let launcher = Process()
+    private func download(_ url: URL, version: String) {
+        installStatus = "Downloading update…"
+        session.downloadTask(with: url) { [weak self] fileURL, response, error in
+            guard let self else { return }
+            guard let fileURL, error == nil, let response = response as? HTTPURLResponse,
+                  (200..<300).contains(response.statusCode) else {
+                self.failUpdate(error?.localizedDescription ?? "Download request failed. Please retry.")
+                return
+            }
+            DispatchQueue.main.async { self.installStatus = "Verifying update…" }
             do {
-                try UpdateInstaller.replacementScript.write(to: scriptURL, atomically: true, encoding: .utf8)
-                launcher.executableURL = URL(fileURLWithPath: "/bin/bash")
-                launcher.arguments = [scriptURL.path, String(pid), currentApp.path,
-                    prepared.replacement.path, prepared.backup.path, tempDir.path, ready.path, "/usr/bin/open"]
-                launcher.standardOutput = FileHandle.nullDevice
-                launcher.standardError = FileHandle.nullDevice
-                try launcher.run()
-                for _ in 0..<50 {
-                    if FileManager.default.fileExists(atPath: ready.path) || !launcher.isRunning { break }
-                    Thread.sleep(forTimeInterval: 0.02)
-                }
-                guard launcher.isRunning, FileManager.default.fileExists(atPath: ready.path) else {
-                    throw UpdateInstaller.InstallerError.helperFailed
+                let temp = FileManager.default.temporaryDirectory.appendingPathComponent("ZcreenUpdate-\(UUID())")
+                try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: false)
+                defer { try? FileManager.default.removeItem(at: temp) }
+                let app = try UpdateInstaller.extractApp(from: fileURL, into: temp)
+                let prepared = try UpdateInstaller().prepare(newApp: app, currentApp: Bundle.main.bundleURL,
+                                                             expectedVersion: version)
+                try UpdateInstaller.launchHelper(prepared)
+                DispatchQueue.main.async {
+                    self.installStatus = "Restarting Zcreen…"
+                    NSApplication.shared.terminate(nil)
                 }
             } catch {
-                if launcher.isRunning { launcher.terminate(); launcher.waitUntilExit() }
-                try? FileManager.default.removeItem(at: prepared.stagingDirectory)
-                throw error
+                self.failUpdate(error.localizedDescription)
             }
-
-            Log.general.info("Auto-update: replacement script launched, terminating app")
-            DispatchQueue.main.async {
-                NSApplication.shared.terminate(nil)
-            }
-        } catch {
-            try? FileManager.default.removeItem(at: tempDir)
-            failUpdate(error.localizedDescription)
-        }
+        }.resume()
     }
 
     private func failUpdate(_ message: String) {
         Log.general.error("Auto-update failed: \(message)")
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.isDownloading = false
-            self.errorMessage = message
-            self.scheduleAutomaticCheck(after: Self.launchDelay)
+            self?.installStatus = nil
+            self?.errorMessage = message
+            self?.scheduleAutomaticCheck(after: Self.launchDelay)
         }
-    }
-
-    // MARK: - Helpers
-
-    private func isNewer(_ remote: String, than local: String) -> Bool {
-        let r = remote.split(separator: ".").compactMap { Int($0) }
-        let l = local.split(separator: ".").compactMap { Int($0) }
-        for i in 0..<max(r.count, l.count) {
-            let rv = i < r.count ? r[i] : 0
-            let lv = i < l.count ? l[i] : 0
-            if rv > lv { return true }
-            if rv < lv { return false }
-        }
-        return false
     }
 }
-
-// MARK: - GitHub API Model
 
 private struct GitHubRelease: Codable {
     let tagName: String
     let htmlURL: String
     let assets: [Asset]
+    let prerelease: Bool?
+    let draft: Bool?
+
+    var page: URL? {
+        guard let url = URL(string: htmlURL), url.scheme == "https" else { return nil }
+        return url
+    }
+
+    var stableVersion: ReleaseVersion? {
+        guard prerelease != true, draft != true, page != nil else { return nil }
+        return ReleaseVersion(tagName.hasPrefix("v") ? String(tagName.dropFirst()) : tagName)
+    }
 
     struct Asset: Codable {
         let name: String
@@ -257,6 +244,6 @@ private struct GitHubRelease: Codable {
     enum CodingKeys: String, CodingKey {
         case tagName = "tag_name"
         case htmlURL = "html_url"
-        case assets
+        case assets, prerelease, draft
     }
 }

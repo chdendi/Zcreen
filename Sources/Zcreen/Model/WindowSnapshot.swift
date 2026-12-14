@@ -100,6 +100,12 @@ struct WindowSnapshot: Codable, Equatable {
         }
 
         func cgRect(in container: CGRect) -> CGRect {
+            // A window is assigned to the display containing its center. Its edges
+            // can legitimately extend across a seam, even to the left or above.
+            if width > 0, height > 0, (0...1).contains(x + width / 2), (0...1).contains(y + height / 2) {
+                return CGRect(x: container.minX + x * container.width, y: container.minY + y * container.height,
+                              width: width * container.width, height: height * container.height)
+            }
             let clampedX = min(max(x, 0), 1)
             let clampedY = min(max(y, 0), 1)
             let clampedWidth = min(max(width, 0), 1)

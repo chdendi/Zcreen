@@ -23,6 +23,7 @@ final class ConfigManager: ObservableObject {
     private let configFileURL: URL
     private var fileMonitor: DispatchSourceFileSystemObject?
     private var directoryMonitor: DispatchSourceFileSystemObject?
+    private var loadedFromDisk = false
     private var pendingReload: DispatchWorkItem?
 
     var hasConfigFile: Bool {
@@ -59,48 +60,29 @@ final class ConfigManager: ObservableObject {
         pendingReload = nil
         watchConfigDirectory()
         watchConfigFile()
-        if hasConfigFile { loadConfig() }
+        if hasConfigFile {
+            loadConfig()
+        } else if loadedFromDisk {
+            configIssue = ConfigIssue(summary: "Config file removed. Last valid settings are still active.",
+                                      fieldPath: nil, suggestion: "Recreate config.json or restart to use defaults.")
+        }
     }
 
     func createExampleConfig() {
-        let example = Configuration(
-            version: 1,
-            screens: [
-                ScreenAlias(alias: "dell-portrait", nameContains: "U2723QE"),
-                ScreenAlias(alias: "dell-main", nameContains: "UP2720Q"),
-                ScreenAlias(alias: "macbook", nameContains: "Built-in"),
-            ],
-            rules: [
-                Rule(app: AppMatcher(bundleId: "com.mitchellh.ghostty", nameContains: nil),
-                     targetScreen: "dell-portrait", profileOverrides: nil),
-                Rule(app: AppMatcher(bundleId: "com.google.Chrome", nameContains: nil),
-                     targetScreen: "dell-main",
-                     profileOverrides: ["2-screen": "macbook"]),
-            ],
-            profiles: [
-                "3-screen": ProfileDef(screenCount: 3),
-                "2-screen": ProfileDef(screenCount: 2),
-            ],
-            windowFilter: WindowFilterConfig(
-                excludedApps: [AppMatcher(bundleId: "com.apple.finder", nameContains: nil)],
-                excludedRoles: nil,
-                excludedSubroles: ["AXFloatingWindow"],
-                minWidth: 50,
-                minHeight: 50,
-                excludeMinimized: true
-            )
-        )
-
+        // Opening the editor must not silently enable rules or change window filters.
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
 
         do {
-            let data = try encoder.encode(example)
-            try data.write(to: configFileURL)
+            let data = try encoder.encode(Configuration.empty)
+            try data.write(to: configFileURL, options: .withoutOverwriting)
             reload()
-            Log.config.info("Example config created at \(self.configFileURL.path)")
+            Log.config.info("Created empty config")
         } catch {
-            Log.config.error("Failed to create example config: \(error.localizedDescription)")
+            if hasConfigFile { reload(); return }
+            configIssue = ConfigIssue(summary: "Cannot create config file", fieldPath: nil,
+                                      suggestion: "Check permissions on the config directory.")
+            Log.config.error("Failed to create config: \(error.localizedDescription)")
         }
     }
 
@@ -141,6 +123,7 @@ final class ConfigManager: ObservableObject {
                 return
             }
 
+            loadedFromDisk = true
             configuration = decoded
             configIssue = nil
             Log.config.info("Config loaded: \(self.configuration.effectiveRules.count) rules")
@@ -167,6 +150,15 @@ final class ConfigManager: ObservableObject {
                 fieldPath: "version",
                 suggestion: "Set version to 1."
             )
+        }
+
+        var counts = Set<Int>()
+        for name in (config.profiles ?? [:]).keys.sorted() {
+            guard let count = config.profiles?[name]?.screenCount, count > 0, counts.insert(count).inserted else {
+                return ConfigIssue(summary: "Screen counts must be positive and unique",
+                                   fieldPath: "profiles.\(name).screenCount",
+                                   suggestion: "Keep only one profile per display count.")
+            }
         }
 
         // Check screen alias uniqueness
@@ -208,6 +200,11 @@ final class ConfigManager: ObservableObject {
                 }
                 if let overrides = rule.profileOverrides {
                     for (profile, alias) in overrides {
+                        if config.profiles?[profile] == nil {
+                            return ConfigIssue(summary: "Unknown profile '\(profile)'",
+                                               fieldPath: "rules[\(i)].profileOverrides.\(profile)",
+                                               suggestion: "Define the profile or remove this override.")
+                        }
                         if !validAliases.contains(alias) {
                             return ConfigIssue(
                                 summary: "Unknown profile override alias '\(alias)'",
@@ -360,9 +357,8 @@ final class ConfigManager: ObservableObject {
         let reload = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingReload = nil
-            guard self.hasConfigFile else { return }
             Log.config.info("Config file changed, reloading...")
-            self.loadConfig()
+            self.reload()
         }
         pendingReload = reload
         DispatchQueue.main.asyncAfter(deadline: .now() + Constants.Timing.configReloadDelay, execute: reload)

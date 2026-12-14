@@ -3,16 +3,17 @@ import Combine
 import CoreGraphics
 
 final class ScreenDetector: ObservableObject {
-    /// Display geometry as CoreGraphics reports it right now. Only fields that agree between
-    /// CoreGraphics (top-left origin) and AppKit (bottom-left origin) are kept.
+    /// Display geometry in CoreGraphics (top-left) coordinates.
     struct DisplayGeometry: Hashable {
         let displayID: CGDirectDisplayID
         let x: Int
+        let y: Int
         let width: Int
         let height: Int
 
         init(displayID: CGDirectDisplayID, frame: CGRect) {
             self.displayID = displayID
+            self.y = Int(frame.minY.rounded())
             self.x = Int(frame.minX.rounded())
             self.width = Int(frame.width.rounded())
             self.height = Int(frame.height.rounded())
@@ -27,6 +28,7 @@ final class ScreenDetector: ObservableObject {
     private let beginConfigSubject = PassthroughSubject<Void, Never>()
     private var cancellables = Set<AnyCancellable>()
     private var callbackRegistered = false
+    private var screensProvider = ScreenDetector.currentSystemScreens
     private var liveGeometryProvider: () -> Set<DisplayGeometry>
 
     var screenCount: Int { screens.count }
@@ -51,7 +53,14 @@ final class ScreenDetector: ObservableObject {
     func liveGeometryMatchesScreens() -> Bool {
         let live = liveGeometryProvider()
         guard !live.isEmpty else { return true }
-        return live == Set(screens.map { DisplayGeometry(displayID: $0.displayID, frame: $0.frame) })
+        return live == Self.geometry(of: screens)
+    }
+
+    private static func geometry(of screens: [ScreenInfo]) -> Set<DisplayGeometry> {
+        Set(screens.map { screen in
+            let frame = CoordinateConverter.accessibilityScreenFrame(for: screen, screens: screens)
+            return DisplayGeometry(displayID: screen.displayID, frame: frame ?? screen.frame)
+        })
     }
 
     /// Fires after screen changes settle. Emits the new profileKey.
@@ -119,7 +128,7 @@ final class ScreenDetector: ObservableObject {
 
     @discardableResult
     func refreshScreens() -> String {
-        var infos = Self.currentSystemScreens()
+        var infos = screensProvider()
         infos.sort { $0.frame.origin.x < $1.frame.origin.x }
         screens = assignPositions(infos)
         profileKey = generateProfileKey(from: screens)
@@ -201,8 +210,9 @@ final class ScreenDetector: ObservableObject {
     /// to report the same displays.
     func setStateForTesting(screens: [ScreenInfo], profileKey: String? = nil, profileLabel: String? = nil,
                             liveGeometry: Set<DisplayGeometry>? = nil) {
-        let geometry = liveGeometry ?? Set(screens.map { DisplayGeometry(displayID: $0.displayID, frame: $0.frame) })
+        let geometry = liveGeometry ?? Self.geometry(of: screens)
         liveGeometryProvider = { geometry }
+        screensProvider = { screens }
         let sorted = screens.sorted { $0.frame.origin.x < $1.frame.origin.x }
         self.screens = assignPositions(sorted)
         self.profileKey = profileKey ?? generateProfileKey(from: self.screens)

@@ -16,6 +16,11 @@ struct FooterSection: View {
                     .textSelection(.enabled)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
+            } else if updater.upToDate {
+                Text("Zcreen is up to date.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
             }
 
             HStack(spacing: 0) {
@@ -43,6 +48,7 @@ struct FooterSection: View {
                 footerButton("Quit", role: .destructive) {
                     NSApplication.shared.terminate(nil)
                 }
+                .disabled(updater.isDownloading)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)

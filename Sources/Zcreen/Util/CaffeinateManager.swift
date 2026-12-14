@@ -2,6 +2,7 @@ import Foundation
 import Combine
 
 final class CaffeinateManager: ObservableObject {
+    @Published private(set) var failureMessage: String?
     @Published private(set) var isActive = false
     @Published private(set) var isIndefinite = false
     @Published private(set) var remainingMinutes = 0
@@ -57,6 +58,7 @@ final class CaffeinateManager: ObservableObject {
 
     private func start(arguments: [String], minutes: Int, indefinite: Bool) {
         deactivate()
+        failureMessage = nil
 
         let proc = Process()
         proc.executableURL = caffeinateExecutableURL
@@ -65,6 +67,7 @@ final class CaffeinateManager: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.process === terminated else { return }
                 self.clearState()
+                if terminated.terminationStatus != 0 { self.failureMessage = "Caffeinate stopped unexpectedly." }
                 Log.general.info("Caffeinate process exited (status \(terminated.terminationStatus))")
             }
         }
@@ -89,6 +92,7 @@ final class CaffeinateManager: ObservableObject {
             Log.general.info("Caffeinate started \(duration)")
         } catch {
             proc.terminationHandler = nil
+            failureMessage = "Could not start Caffeinate. Check the logs and retry."
             Log.general.error("Failed to start caffeinate: \(error.localizedDescription)")
         }
     }

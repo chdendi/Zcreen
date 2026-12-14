@@ -14,6 +14,9 @@ struct CaffeinateSection: View {
                 activeView
             } else {
                 inactiveView
+                if let message = manager.failureMessage {
+                    Text(message).font(.caption).foregroundStyle(.orange).padding(.horizontal, 12)
+                }
             }
         }
     }

@@ -6,7 +6,7 @@ build:
 release:
 	swift build -c release
 
-bundle: release
+bundle:
 	bash Scripts/bundle.sh
 
 install: bundle

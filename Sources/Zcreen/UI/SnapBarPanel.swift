@@ -4,19 +4,47 @@ import Cocoa
 // MARK: - State
 
 final class SnapBarState: ObservableObject {
-    @Published var highlightedGroupIndex: Int?
-    @Published var highlightedZoneIndex: Int?
+    struct Selection: Equatable {
+        let group: Int
+        let zone: Int
+    }
+
+    @Published private(set) var selection: Selection?
     let groups: [PresetGroup]
+    var highlightedGroupIndex: Int? { selection?.group }
+    var highlightedZoneIndex: Int? { selection?.zone }
 
     init(groups: [PresetGroup]) {
         self.groups = groups
     }
 
-    var highlightedPreset: LayoutPreset? {
-        guard let gi = highlightedGroupIndex, let zi = highlightedZoneIndex,
-              gi < groups.count, zi < groups[gi].zones.count
-        else { return nil }
-        return groups[gi].zones[zi].preset
+    func select(_ next: Selection?) {
+        if selection != next { selection = next }
+    }
+
+    func preset(at selection: Selection?) -> LayoutPreset? {
+        guard let selection else { return nil }
+        return groups[selection.group].zones[selection.zone].preset
+    }
+
+    var highlightedPreset: LayoutPreset? { preset(at: selection) }
+
+    func hitTest(_ pt: NSPoint, in frame: NSRect) -> Selection? {
+        guard frame.contains(pt) else { return nil }
+        let y = frame.maxY - Constants.Panel.verticalPadding - pt.y
+        guard y >= 0, pt.y >= frame.minY + Constants.Panel.verticalPadding else { return nil }
+        var x = pt.x - frame.minX - Constants.Panel.horizontalPadding
+        for (index, group) in groups.enumerated() {
+            defer { x -= group.iconWidth + Constants.Panel.groupGap }
+            guard x >= -4, x < group.iconWidth + 4 else { continue }
+            // CGRect excludes its max edges. Keep labels and extended edges inside the final zone.
+            let point = CGPoint(x: max(0, min(CGFloat(1).nextDown, x / group.iconWidth)),
+                                y: min(CGFloat(1).nextDown, y / group.iconHeight))
+            if let zone = group.zones.firstIndex(where: { $0.hitRect.contains(point) }) {
+                return Selection(group: index, zone: zone)
+            }
+        }
+        return nil
     }
 }
 
@@ -32,12 +60,14 @@ final class SnapBarPanel {
     static var labelHeight: CGFloat { Constants.Panel.labelHeight }
     static var iconLabelGap: CGFloat { Constants.Panel.iconLabelGap }
 
-    private var groupOrigins: [(x: CGFloat, iconWidth: CGFloat, iconHeight: CGFloat)] = []
+    private var preview: NSPanel?
 
     init(groups: [PresetGroup]) {
         state = SnapBarState(groups: groups)
-        let (panelWidth, panelHeight, origins) = Self.computeLayout(groups: state.groups)
-        groupOrigins = origins
+        let panelWidth = groups.reduce(CGFloat.zero) { $0 + $1.iconWidth }
+            + CGFloat(max(groups.count - 1, 0)) * Self.groupGap + Self.panelPadding * 2
+        let panelHeight = (groups.map(\.iconHeight).max() ?? 0)
+            + Self.labelHeight + Self.iconLabelGap + Self.verticalPadding * 2
 
         let rect = NSRect(x: 0, y: 0, width: panelWidth, height: panelHeight)
         panel = NSPanel(
@@ -71,81 +101,44 @@ final class SnapBarPanel {
     }
 
     func hide() {
+        preview?.orderOut(nil)
         panel.orderOut(nil)
-        state.highlightedGroupIndex = nil
-        state.highlightedZoneIndex = nil
+        state.select(nil)
     }
 
-    /// Hit test: returns the preset at the given NS screen point, or nil.
-    func presetAt(_ pt: NSPoint) -> LayoutPreset? {
-        let pf = panel.frame
-        guard pf.contains(pt) else { return nil }
-
-        let localX = pt.x - pf.origin.x - Self.panelPadding
-        let panelLocalY = pt.y - pf.origin.y  // 0 = panel bottom
-
-        for (gi, origin) in groupOrigins.enumerated() {
-            let group = state.groups[gi]
-            // Expand X hit area by 4pt on each side for easier targeting
-            guard localX >= origin.x - 4 && localX < origin.x + origin.iconWidth + 4 else { continue }
-
-            let cellLocalX = max(0, min(1, (localX - origin.x) / origin.iconWidth))
-
-            // Accept hits anywhere in the cell height (icon + label area)
-            let cellTopY = pf.height - Self.verticalPadding
-            let cellBottomY = Self.verticalPadding
-            guard panelLocalY >= cellBottomY && panelLocalY <= cellTopY else { continue }
-
-            // Map Y to icon zone coords (0=top, 1=bottom), clamped
-            let iconTopY = cellTopY
-            let iconBottomY = iconTopY - origin.iconHeight
-            let rawY = 1.0 - (panelLocalY - iconBottomY) / origin.iconHeight
-            let cellLocalY = max(0, min(1, rawY))
-
-            for (zi, zone) in group.zones.enumerated() {
-                if zone.hitRect.contains(CGPoint(x: cellLocalX, y: cellLocalY)) {
-                    state.highlightedGroupIndex = gi
-                    state.highlightedZoneIndex = zi
-                    return zone.preset
-                }
-            }
-        }
-
-        state.highlightedGroupIndex = nil
-        state.highlightedZoneIndex = nil
-        return nil
+    func presetAt(_ point: NSPoint) -> LayoutPreset? {
+        state.preset(at: state.hitTest(point, in: panel.frame))
     }
 
-    /// Update highlight state (returns preset or nil)
-    @discardableResult
-    func updateHighlight(at pt: NSPoint) -> LayoutPreset? {
-        let result = presetAt(pt)
-        if result == nil {
-            state.highlightedGroupIndex = nil
-            state.highlightedZoneIndex = nil
+    func updateHighlight(at point: NSPoint, on screen: NSScreen) {
+        let selection = state.hitTest(point, in: panel.frame)
+        guard selection != state.selection else { return }
+        state.select(selection)
+        guard let preset = state.highlightedPreset else {
+            preview?.orderOut(nil)
+            return
         }
-        return result
+        let visible = screen.visibleFrame
+        // Presets measure from the top. Mirror the local Y axis to draw in AppKit.
+        let target = preset.frame(for: CGRect(origin: .zero, size: visible.size))
+        let rect = CGRect(x: visible.minX + target.minX, y: visible.maxY - target.maxY,
+                          width: target.width, height: target.height)
+        let overlay = preview ?? makePreview()
+        preview = overlay
+        overlay.setFrame(rect, display: false)
+        overlay.order(.below, relativeTo: panel.windowNumber)
     }
 
-    // MARK: - Layout calculation
-
-    private static func computeLayout(groups: [PresetGroup])
-        -> (width: CGFloat, height: CGFloat, origins: [(x: CGFloat, iconWidth: CGFloat, iconHeight: CGFloat)])
-    {
-        var origins: [(x: CGFloat, iconWidth: CGFloat, iconHeight: CGFloat)] = []
-        var x: CGFloat = 0
-        var maxIconH: CGFloat = 0
-
-        for (i, g) in groups.enumerated() {
-            if i > 0 { x += groupGap }
-            origins.append((x: x, iconWidth: g.iconWidth, iconHeight: g.iconHeight))
-            x += g.iconWidth
-            maxIconH = max(maxIconH, g.iconHeight)
-        }
-
-        let totalWidth = x + panelPadding * 2
-        let totalHeight = maxIconH + labelHeight + iconLabelGap + verticalPadding * 2
-        return (totalWidth, totalHeight, origins)
+    private func makePreview() -> NSPanel {
+        let overlay = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                              backing: .buffered, defer: false)
+        overlay.level = panel.level
+        overlay.collectionBehavior = panel.collectionBehavior
+        overlay.ignoresMouseEvents = true
+        overlay.isOpaque = false
+        overlay.hasShadow = false
+        overlay.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.18)
+        return overlay
     }
 }
 
@@ -155,7 +148,7 @@ struct SnapBarContentView: View {
     @ObservedObject var state: SnapBarState
 
     var body: some View {
-        HStack(spacing: 22) {
+        HStack(spacing: SnapBarPanel.groupGap) {
             ForEach(Array(state.groups.enumerated()), id: \.element.id) { gi, group in
                 GroupCellView(
                     group: group,
@@ -164,8 +157,8 @@ struct SnapBarContentView: View {
                 )
             }
         }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 18)
+        .padding(.horizontal, SnapBarPanel.panelPadding)
+        .padding(.vertical, SnapBarPanel.verticalPadding)
         .background(.ultraThinMaterial)
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .overlay(
@@ -182,7 +175,7 @@ struct GroupCellView: View {
     let activeZoneIndex: Int?
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: SnapBarPanel.iconLabelGap) {
             ZStack {
                 ForEach(Array(group.rects.enumerated()), id: \.offset) { ri, rect in
                     RoundedRectangle(cornerRadius: 3)

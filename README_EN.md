@@ -45,11 +45,12 @@
 | Feature | Details |
 |---------|---------|
 | **Auto Save & Restore Layouts** | Remembers exact window positions per physical screen combination using display UUIDs (with hardware fingerprint fallback); handles portrait screens, mixed resolutions, and arbitrary arrangements |
-| **Previous Layout** | Use **Restore Previous Layout** to recover the previous saved layout for the current display setup |
+| **History and undo** | Preview saved layouts in **History** or undo the last placement with **Undo** |
+| **App rules** | Open **Rules…** to see which running apps match each destination before applying rules |
 | **Snap Bar — Drag to Layout** | Floating layout bar pops up at the top of the screen while dragging a window: **Full / Padded (80%) / ½ / ⅓ / ¼**, auto-vertical splits on portrait displays, 6pt smart gaps |
 | **Caffeinate** | Keep the display awake for 1h / 2h / 4h, or choose **∞** to keep it awake until you click **Stop** or quit Zcreen |
 | **Low Disk Space Warning** | Displays remaining volume capacity when the Home volume drops strictly below **10%** free (metadata only — no scanning or cleanup) |
-| **One-Click Feedback** | Open `Feedback` from the menu (or click the top-left Zcreen icon 5 times) to bundle the last 2 days of logs into a reviewable email draft |
+| **One-Click Feedback** | Open `Feedback` from the menu (or click the top-left Zcreen icon 5 times) to compose a reviewable email draft. Attaching logs is optional |
 
 ---
 
@@ -57,8 +58,8 @@
 
 - **Pure Swift, zero third-party dependencies**: Built with Swift Package Manager (SwiftUI + AppKit + Accessibility API), distributed as a signed & Apple-notarized Universal Binary (`arm64` + `x86_64`).
 - **Wake & display-reconfiguration guards**: Multi-pass restore retries and incomplete-inventory protection prevent transient wake states from overwriting saved layouts; unresponsive apps enter a timed `unresponsiveUntil` backoff so one hung process never stalls main-thread AX enumeration.
-- **Signature-verified atomic auto-updates**: `UpdateInstaller` validates Bundle ID and Developer ID Team Identifier against the running app using Apple `SecRequirement` + strict all-architecture `SecStaticCodeCheckValidity`, staging replacements with automatic rollback.
-- **23 regression test suites**: Dependency-injected orchestrator, coordinate conversion, window matching, restore retry, disk/power monitors, and update staging verified on `macos-15` CI.
+- **Signature-verified atomic auto-updates**: `UpdateInstaller` validates Bundle ID and Developer ID Team Identifier against the running app using Apple `SecRequirement` + strict all-architecture `SecStaticCodeCheckValidity`, and waits for the replacement app to confirm that it started.
+- **Regression tests** cover the orchestrator, coordinate conversion, window matching, restore retry, disk/power monitors, and update staging on `macos-15` CI.
 
 ```mermaid
 flowchart LR
@@ -88,7 +89,15 @@ make install
 ```
 
 - **Requirements**: macOS 13+ (Ventura), Apple Silicon or Intel, Accessibility permission.
-- **Run tests**: `swift test`
+- **Run tests** with `swift test`
+
+### Save, restore and undo
+
+- **Save Layout** creates a checkpoint for the current displays. A successful save cancels earlier restore and rule retries. Wait for displays to settle after a change or wake.
+- **Restore** reports confirmed, unconfirmed and unmatched windows separately from windows of closed apps and requested rule moves. It leaves closed apps closed. **Retry Unconfirmed** rechecks the original windows and skips ones you have since moved.
+- **Undo** reverts the most recent snap, layout restore or rule placement, including automatic moves on app launch. It skips minimized windows and windows more than 2pt from their observed placement. Actions that move no windows preserve the previous undo record. Changing displays, sleeping or saving manually clears this in-memory action.
+- **Previous** restores the last distinct layout. **History** shows previews, timestamps and window counts for the current displays. Choosing a version archives the current layout first. Undo moves windows. Use History to switch saved versions.
+- **Config File** initially creates an empty configuration. See the [example](./config-example.json) for optional rules. The first matching rule with a connected destination wins. Either bundle ID or name can match. Use one profile per display count. If there is no saved layout, **Restore** leaves windows alone. Open **Rules…** and select **Apply Rules** to use rules independently.
 
 ---
 
@@ -96,6 +105,8 @@ make install
 <summary><strong>Snap Bar Zones, Auto-Update Details & Troubleshooting</strong></summary>
 
 ### Snap Bar Zones
+
+Drag a title bar and hover over a zone to preview the placement. Release over a zone to snap, or press Esc or release outside the zones to cancel.
 
 | Layout | Description |
 |--------|-------------|
@@ -107,8 +118,10 @@ make install
 
 ### Auto-Updates, Logs & Feedback
 
-- **Auto-updates**: Checks every 24 hours or when you click **Check for Updates**. Verifies Bundle ID and Developer ID signing team before staging and swapping; rolls back on replacement or launch failure and keeps only the previous bundle in `.ZcreenUpdate-*/Previous.app`. Ad-hoc source builds require manual updates.
-- **Logs & Feedback**: Click `Feedback` in the menu or click the top-left Zcreen icon **5 times** (≤ 2 seconds between clicks) to compose a report with up to 4 MB of recent logs (packaged only after confirmation). Raw logs live in `~/Library/Logs/Zcreen/zcreen-YYYYMMDD.log`; config and snapshots live under `~/.config/zcreen`. Open them from **Logs**, **Config File**, or **Snapshots** in the menu. Logs may contain app names and window titles. Creating a feedback package removes local feedback packages older than seven days.
+- **Update checks** run 24 hours after a successful check. Failures retry at increasing intervals from one minute to one hour. Use **Check for Updates** to check manually. Installation verifies the version, bundle ID and signing team again. Ad-hoc builds require a manual download.
+- **Recovery** uses a same-volume swap. After the new app confirms startup, the previous app is kept in the adjacent `.ZcreenUpdate-*/Previous.app`. A failed launch triggers a verified rollback once the new process stops. If the installer cannot verify the original app or confirm process exit, it preserves both copies. Keep the recovery directory and consult **Logs**. Upgrades from older clients still use their original installer.
+- **Feedback** opens from the menu or five clicks on the Zcreen icon within two seconds of each other. Logs are opt-in and limited to 4 MiB from the past two days. They may include app names, display details and window titles from older builds. Review the draft before sending. Use **Open Package** to retrieve the ZIP without a mail client. Creating a feedback package removes packages older than seven days.
+- **Local files** live in `~/Library/Logs/Zcreen/` for logs and `~/.config/zcreen/` for settings and snapshots. Snapshots include window titles. Review before sharing.
 
 ### Troubleshooting
 

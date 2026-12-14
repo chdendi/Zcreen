@@ -162,3 +162,47 @@ final class ConfigManagerTests: XCTestCase {
         FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     }
 }
+
+extension ConfigManagerTests {
+    func testReloadReportsMissingConfig() throws {
+        let dir = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try writeConfig(configJSON(alias: "initial"), to: dir)
+        let c = ConfigManager(configDirectory: dir)
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("config.json"))
+        c.reload()
+        XCTAssertEqual(c.configuration.screens?.first?.alias, "initial")
+        XCTAssertNotNil(c.configIssue)
+    }
+
+    func testEmptyTemplateCannotReplaceAnExistingUserFile() throws {
+        let dir = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let manager = ConfigManager(configDirectory: dir)
+        let json = configJSON(alias: "user")
+        try writeConfig(json, to: dir)
+        manager.createExampleConfig()
+        XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("config.json"), encoding: .utf8), json)
+        XCTAssertEqual(manager.configuration.screens?.first?.alias, "user")
+    }
+
+    func testProfileOverrideRequiresAnExistingProfile() throws {
+        let dir = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try writeConfig("""
+        {"version":1,"screens":[{"alias":"main","nameContains":"Built-in"}],
+        "rules":[{"app":{"bundleId":"com.test"},"targetScreen":"main","profileOverrides":{"none":"main"}}]}
+        """, to: dir)
+        let manager = ConfigManager(configDirectory: dir)
+        XCTAssertEqual(manager.configIssue?.fieldPath, "rules[0].profileOverrides.none")
+    }
+
+    func testConflictingProfiles() throws {
+        let dir = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try writeConfig(
+            #"{"version":1,"profiles":{"home":{"screenCount":2},"desk":{"screenCount":2}}}"#, to: dir)
+        let c = ConfigManager(configDirectory: dir)
+        XCTAssertNotNil(c.configIssue, "Duplicate counts cannot identify two different profiles")
+    }
+}

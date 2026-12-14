@@ -17,3 +17,13 @@ jobs:
         run: swift test
       - name: Build Apple Silicon and Intel release
         run: swift build -c release --arch arm64 --arch x86_64
+      - name: Verify the packaged universal app
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          UNIVERSAL_BUILD=1 bash Scripts/bundle.sh --skip-build --version 1.2.3 --output-dir "$work"
+          xattr -w com.zcreen.archive-test metadata "$work/Zcreen.app/Contents/Resources/AppIcon.icns"
+          ditto -c -k --sequesterRsrc --keepParent "$work/Zcreen.app" "$work/Zcreen-v1.2.3.zip"
+          bash Scripts/verify-release-zip.sh "$work/Zcreen-v1.2.3.zip" 1.2.3

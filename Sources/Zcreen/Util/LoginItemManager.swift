@@ -1,6 +1,11 @@
 import ServiceManagement
 
 enum LoginItemManager {
+    static var approvalMessage: String? {
+        SMAppService.mainApp.status == .requiresApproval
+            ? "Approve Zcreen in System Settings → General → Login Items." : nil
+    }
+
     static var isEnabled: Bool {
         SMAppService.mainApp.status == .enabled
     }

@@ -55,11 +55,11 @@ struct FeedbackReportBuilder {
             if includeLogs {
                 let files = (try? FileManager.default.contentsOfDirectory(at: logsDirectory,
                     includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey])) ?? []
-                let recent = try files.filter { file in
-                    let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey])
-                    return values.isRegularFile == true && values.isSymbolicLink != true &&
-                        file.lastPathComponent.range(of: "^zcreen-[0-9]{8}(\\.1)?\\.log$", options: .regularExpression) != nil &&
-                        (values.contentModificationDate ?? .distantPast) >= now.addingTimeInterval(-2 * 86_400)
+                let recent = files.filter { file in
+                    guard FileLogSink.isManagedLog(file),
+                          let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                    else { return false }
+                    return modified >= now.addingTimeInterval(-2 * 86_400)
                 }.sorted { $0.lastPathComponent > $1.lastPathComponent }
                 for file in recent where remaining > 0 {
                     let handle = try FileHandle(forReadingFrom: file)
@@ -67,7 +67,10 @@ struct FeedbackReportBuilder {
                     let size = try handle.seekToEnd()
                     let limit = min(UInt64(remaining), size)
                     try handle.seek(toOffset: size - limit)
-                    let data = try handle.read(upToCount: Int(limit)) ?? Data()
+                    let tail = try handle.read(upToCount: Int(limit)) ?? Data()
+                    // A byte budget can start in the middle of a UTF-8 scalar.
+                    let data = tail.drop(while: { $0 & 0xc0 == 0x80 })
+                    guard !data.isEmpty else { continue }
                     try data.write(to: content.appendingPathComponent(file.lastPathComponent), options: .atomic)
                     remaining -= data.count
                     count += 1

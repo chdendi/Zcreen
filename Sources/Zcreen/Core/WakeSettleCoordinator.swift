@@ -55,10 +55,10 @@ final class WakeSettleCoordinator {
         self.onSettled = onSettled
     }
 
-    func suspend() {
+    func suspend(interruptedRestore: Bool = false) {
         suspendProfileKey = screenDetector.profileKey
         suspendFingerprint = screenDetector.topologyFingerprint
-        sawDisplayEventSinceSuspend = false
+        sawDisplayEventSinceSuspend = interruptedRestore
         generation &+= 1
         isActive = false
     }

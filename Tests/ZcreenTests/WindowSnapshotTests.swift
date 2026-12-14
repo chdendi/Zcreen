@@ -122,3 +122,12 @@ final class WindowSnapshotTests: XCTestCase {
         XCTAssertEqual(resolved.height, 400)
     }
 }
+
+extension WindowSnapshotTests {
+    func testSpanningFrame() {
+        let main = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let original = CGRect(x: 1000, y: 100, width: 800, height: 600)
+        let relative = WindowSnapshot.CodableRect.relative(from: original, in: main)
+        XCTAssertEqual(relative.cgRect(in: main), original)
+    }
+}

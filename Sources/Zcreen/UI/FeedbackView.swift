@@ -1,20 +1,32 @@
 import SwiftUI
 import AppKit
 
-final class FeedbackController: NSObject, ObservableObject, NSSharingServiceDelegate {
+final class FeedbackController: NSObject, ObservableObject, NSSharingServiceDelegate, NSWindowDelegate {
     static let shared = FeedbackController()
-    @Published var descriptionText = ""
-    @Published var includeLogs = true
+    @Published var descriptionText = "" { didSet { if oldValue != descriptionText { invalidateDraft() } } }
+    @Published var includeLogs = false { didSet { if oldValue != includeLogs { invalidateDraft() } } }
     @Published private(set) var isPreparing = false
     @Published private(set) var message = ""
     @Published private(set) var report: FeedbackReport?
     private var window: NSWindow?
+    private var generation = 0
     private var sharingService: NSSharingService?
+    typealias Prepare = (String, Bool, @escaping (Result<FeedbackReport, Error>) -> Void) -> Void
+    private let prepare: Prepare
+    private let composeEmail: () -> NSSharingService?
+
+    init(prepare: @escaping Prepare = FeedbackController.prepareReport,
+         composeEmail: @escaping () -> NSSharingService? = { NSSharingService(named: .composeEmail) }) {
+        self.prepare = prepare
+        self.composeEmail = composeEmail
+        super.init()
+    }
 
     func present() {
         if window == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 440),
                 styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.delegate = self
             window.title = "Zcreen Feedback"
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: FeedbackView(controller: self))
@@ -27,54 +39,80 @@ final class FeedbackController: NSObject, ObservableObject, NSSharingServiceDele
 
     func createDraft() {
         guard !isPreparing else { return }
+        invalidateDraft()
+        let request = generation
         isPreparing = true
-        message = ""
-        report = nil
-        let description = descriptionText
-        let logs = includeLogs
-        let builder = FeedbackReportBuilder(logsDirectory: FileLogSink.shared.directoryURL,
-            outputDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ZcreenFeedback"),
-            version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev",
-            systemVersion: ProcessInfo.processInfo.operatingSystemVersionString)
-        FileLogSink.shared.flush { [weak self] in
-            do {
-                let report = try builder.build(description: description, includeLogs: logs)
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.report = report
-                    self.isPreparing = false
-                    let items: [Any] = [report.body, report.archive]
-                    guard let service = NSSharingService(named: .composeEmail), service.canPerform(withItems: items) else {
-                        self.message = "No compatible mail app is available. Open the package below and send it manually, or configure a mail account."
-                        return
-                    }
-                    service.recipients = [FeedbackReport.recipient]
-                    service.subject = report.subject
-                    service.delegate = self
-                    self.sharingService = service
-                    service.perform(withItems: items)
-                    self.message = "Email draft opened. Review the attachment and click Send in your mail app."
+        prepare(descriptionText, includeLogs) { [weak self] result in
+            guard let self, self.generation == request else {
+                if case .success(let report) = result {
+                    try? FileManager.default.removeItem(at: report.directory)
                 }
-            } catch {
-                DispatchQueue.main.async { [weak self] in
-                    self?.isPreparing = false
-                    self?.message = "Could not create feedback: \(error.localizedDescription)"
+                return
+            }
+            self.isPreparing = false
+            switch result {
+            case .failure(let error):
+                self.message = "Could not create feedback: \(error.localizedDescription)"
+            case .success(let report):
+                self.report = report
+                let items: [Any] = [report.body, report.archive]
+                guard let service = self.composeEmail(), service.canPerform(withItems: items) else {
+                    self.message = "No compatible mail app is available. Open the package below to send it manually."
+                    return
                 }
+                service.recipients = [FeedbackReport.recipient]
+                service.subject = report.subject
+                service.delegate = self
+                self.sharingService = service
+                service.perform(withItems: items)
+                self.message = "Email draft opened. Review the attachment and click Send in your mail app."
             }
         }
     }
 
-    func dismiss() { window?.close() }
+    private static func prepareReport(description: String, logs: Bool,
+                                      completion: @escaping (Result<FeedbackReport, Error>) -> Void) {
+        let builder = FeedbackReportBuilder(logsDirectory: FileLogSink.shared.directoryURL,
+            outputDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("ZcreenFeedback"),
+            version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev",
+            systemVersion: ProcessInfo.processInfo.operatingSystemVersionString)
+        FileLogSink.shared.flush {
+            DispatchQueue.global(qos: .utility).async {
+                let result = Result { try builder.build(description: description, includeLogs: logs) }
+                DispatchQueue.main.async { completion(result) }
+            }
+        }
+    }
+
+    private func invalidateDraft() {
+        generation &+= 1
+        sharingService?.delegate = nil
+        sharingService = nil
+        isPreparing = false
+        report = nil
+        message = ""
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        invalidateDraft()
+        includeLogs = false
+    }
+
+    func dismiss() {
+        invalidateDraft()
+        window?.close()
+    }
 
     func sharingService(_ sharingService: NSSharingService, didFailToShareItems items: [Any], error: Error) {
         DispatchQueue.main.async { [weak self] in
+            guard self?.sharingService === sharingService else { return }
             self?.message = "Could not open the mail draft. Open the package below and send it manually."
             self?.sharingService = nil
         }
     }
 
     func sharingService(_ sharingService: NSSharingService, didShareItems items: [Any]) {
-        self.sharingService = nil
+        if self.sharingService === sharingService { self.sharingService = nil }
     }
 }
 
@@ -94,7 +132,7 @@ struct FeedbackView: View {
                 .disabled(controller.isPreparing)
             Toggle("Attach recent Zcreen logs (up to 2 days, 4 MB)", isOn: $controller.includeLogs)
                 .disabled(controller.isPreparing)
-            Text("Logs may contain app names and window titles. Confirmation creates a local email draft; review it before sending.")
+            Text("Optional logs may include app names, display details and older window titles. Review the draft before sending.")
                 .font(.caption).foregroundStyle(.secondary)
             if !controller.message.isEmpty {
                 Text(controller.message).font(.callout).textSelection(.enabled)

@@ -1,25 +1,114 @@
+import AppKit
 import SwiftUI
 
+/// Measures its child at unconstrained vertical height so containers like
+/// `MenuBarExtra(.window)` — which probe with `height = 0` — receive the real
+/// content height clamped to `maxHeight` instead of collapsing a `ScrollView`
+/// fallback to zero.
+struct ClampedVerticalLayout: Layout {
+    let maxHeight: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        let ideal = subview.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        let ceiling = max(0, floor(maxHeight))
+        // Round up fractional heights so AppKit frame rounding does not fall slightly
+        // below the content's ideal height and push ViewThatFits into ScrollView.
+        let height = min(ceil(ideal.height), ceiling)
+        return CGSize(width: ideal.width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let subview = subviews.first else { return }
+        subview.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
 struct MenuBarView: View {
+    static let menuWidth: CGFloat = 300
+    static let verticalMargin: CGFloat = 48
+    static let minMenuHeight: CGFloat = 240
+    static let fallbackScreenHeight: CGFloat = 800
+
+    struct ScreenMetrics: Equatable {
+        let frame: CGRect
+        let visibleFrame: CGRect
+    }
+
     @ObservedObject var orchestrator: Orchestrator
     @ObservedObject var diskSpace: DiskSpaceMonitor
-    @State private var launchAtLogin = LoginItemManager.isEnabled
+    private let maxHeightProvider: () -> CGFloat
+    private let isAccessibilityTrusted: () -> Bool
+    private let loginItemState: () -> (enabled: Bool, approvalMessage: String?)
+    @State private var maxHeight: CGFloat
+    @State private var launchAtLogin: Bool
     @State private var hoveredButton: String?
     @State private var loginError: String?
-    @State private var accessibilityOK = AccessibilityHelper.isTrusted
+    @State private var accessibilityOK: Bool
+
+    init(
+        orchestrator: Orchestrator,
+        diskSpace: DiskSpaceMonitor,
+        maxHeightProvider: @escaping () -> CGFloat = MenuBarView.defaultMaxHeight,
+        isAccessibilityTrusted: @escaping () -> Bool = { AccessibilityHelper.isTrusted },
+        loginItemState: @escaping () -> (enabled: Bool, approvalMessage: String?) = {
+            (LoginItemManager.isEnabled, LoginItemManager.approvalMessage)
+        }
+    ) {
+        self.orchestrator = orchestrator
+        self.diskSpace = diskSpace
+        self.maxHeightProvider = maxHeightProvider
+        self.isAccessibilityTrusted = isAccessibilityTrusted
+        self.loginItemState = loginItemState
+        let login = loginItemState()
+        self._maxHeight = State(initialValue: maxHeightProvider())
+        self._launchAtLogin = State(initialValue: login.enabled)
+        self._loginError = State(initialValue: login.approvalMessage)
+        self._accessibilityOK = State(initialValue: isAccessibilityTrusted())
+    }
+
+    static func maxMenuHeight(
+        mouseLocation: NSPoint,
+        screens: [ScreenMetrics],
+        mainVisibleHeight: CGFloat?
+    ) -> CGFloat {
+        let matchedScreen = screens.first { screen in
+            let frame = screen.frame
+            return mouseLocation.x >= frame.minX && mouseLocation.x <= frame.maxX
+                && mouseLocation.y >= frame.minY && mouseLocation.y <= frame.maxY
+        }
+        let visibleHeight = matchedScreen?.visibleFrame.height
+            ?? mainVisibleHeight
+            ?? screens.first?.visibleFrame.height
+            ?? fallbackScreenHeight
+        return max(minMenuHeight, floor(visibleHeight - verticalMargin))
+    }
+
+    static func defaultMaxHeight() -> CGFloat {
+        let metrics = NSScreen.screens.map {
+            ScreenMetrics(frame: $0.frame, visibleFrame: $0.visibleFrame)
+        }
+        return maxMenuHeight(
+            mouseLocation: NSEvent.mouseLocation,
+            screens: metrics,
+            mainVisibleHeight: NSScreen.main?.visibleFrame.height
+        )
+    }
 
     var body: some View {
-        let height = (NSScreen.main?.visibleFrame.height ?? 800) - 48
-        ViewThatFits(in: .vertical) {
-            content.fixedSize(horizontal: false, vertical: true)
-            ScrollView { content }
+        ClampedVerticalLayout(maxHeight: maxHeight) {
+            ViewThatFits(in: .vertical) {
+                content.fixedSize(horizontal: false, vertical: true)
+                ScrollView { content.fixedSize(horizontal: false, vertical: true) }
+            }
         }
-        .frame(width: 300)
-        .frame(maxHeight: height)
+        .frame(width: Self.menuWidth)
         .onAppear {
-            accessibilityOK = AccessibilityHelper.isTrusted
-            launchAtLogin = LoginItemManager.isEnabled
-            loginError = LoginItemManager.approvalMessage
+            maxHeight = maxHeightProvider()
+            accessibilityOK = isAccessibilityTrusted()
+            let login = loginItemState()
+            launchAtLogin = login.enabled
+            loginError = login.approvalMessage
             orchestrator.caffeinateManager.refreshRemainingTime()
             diskSpace.refresh()
         }
@@ -36,7 +125,7 @@ struct MenuBarView: View {
             if !accessibilityOK {
                 PermissionBanner()
                     .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
-                        accessibilityOK = AccessibilityHelper.isTrusted
+                        accessibilityOK = isAccessibilityTrusted()
                     }
             }
 

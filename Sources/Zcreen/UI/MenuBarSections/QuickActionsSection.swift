@@ -71,7 +71,11 @@ struct QuickActionsSection: View {
                 HStack(spacing: 8) {
                     if !orchestrator.configManager.configuration.effectiveRules.isEmpty {
                         actionButton(title: "Rules…", icon: "list.bullet") { showingRules = true }
-                            .popover(isPresented: $showingRules) { rulePreview }
+                            .popover(isPresented: $showingRules) {
+                                RulePreviewView(orchestrator: orchestrator) {
+                                    showingRules = false
+                                }
+                            }
                     }
                     actionButton(title: "Feedback", icon: "bubble.left.and.bubble.right") {
                         FeedbackController.shared.present()
@@ -81,43 +85,6 @@ struct QuickActionsSection: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
         }
-    }
-
-    private var rulePreview: some View {
-        let rules = orchestrator.rulePreview()
-        return VStack(alignment: .leading, spacing: 10) {
-            Text("App Rules").font(.headline)
-            Text("The first matching rule with a connected screen wins. Window filters apply when moving.")
-                .font(.caption).foregroundStyle(.secondary)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(rules.indices, id: \.self) { index in
-                        let rule = rules[index]
-                        Divider()
-                        Text("\(index + 1). \(rule.matcher) → \(rule.target)").font(.callout.weight(.medium))
-                        if let screen = rule.screenName {
-                            Text(screen).font(.caption)
-                            Text(rule.apps.isEmpty ? "No assigned running apps" : rule.apps.joined(separator: ", "))
-                                .font(.caption).foregroundStyle(.secondary)
-                        } else {
-                            Text("Display offline").font(.caption).foregroundStyle(.orange)
-                        }
-                    }
-                }
-            }
-            .frame(height: min(300, CGFloat(rules.count) * 82))
-            HStack {
-                Button("Cancel") { showingRules = false }
-                Spacer()
-                Button("Apply Rules") {
-                    showingRules = false
-                    orchestrator.applyAllRules()
-                }
-                .disabled(!rules.contains { !$0.apps.isEmpty })
-            }
-        }
-        .padding(14)
-        .frame(width: 310)
     }
 
     private func actionButton(title: String, icon: String, action: @escaping () -> Void) -> some View {
@@ -135,5 +102,51 @@ struct QuickActionsSection: View {
             .clipShape(RoundedRectangle(cornerRadius: 7))
         }
         .buttonStyle(.plain)
+    }
+}
+
+struct RulePreviewView: View {
+    @ObservedObject var orchestrator: Orchestrator
+    let onDismiss: () -> Void
+
+    var body: some View {
+        let rules = orchestrator.rulePreview()
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("App Rules").font(.headline)
+            Text("The first matching rule with a connected screen wins. Window filters apply when moving.")
+                .font(.caption).foregroundStyle(.secondary)
+            if rules.isEmpty {
+                Text("No app rules configured.").font(.callout)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(rules.indices, id: \.self) { index in
+                            let rule = rules[index]
+                            Divider()
+                            Text("\(index + 1). \(rule.matcher) → \(rule.target)").font(.callout.weight(.medium))
+                            if let screen = rule.screenName {
+                                Text(screen).font(.caption)
+                                Text(rule.apps.isEmpty ? "No assigned running apps" : rule.apps.joined(separator: ", "))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                Text("Display offline").font(.caption).foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                }
+                .frame(height: min(300, CGFloat(rules.count) * 82))
+            }
+            HStack {
+                Button("Cancel") { onDismiss() }
+                Spacer()
+                Button("Apply Rules") {
+                    onDismiss()
+                    orchestrator.applyAllRules()
+                }
+                .disabled(!rules.contains { !$0.apps.isEmpty })
+            }
+        }
+        .padding(14)
+        .frame(width: 310)
     }
 }

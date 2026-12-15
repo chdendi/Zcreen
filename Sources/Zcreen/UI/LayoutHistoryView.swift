@@ -3,7 +3,14 @@ import SwiftUI
 struct LayoutHistoryView: View {
     @ObservedObject var orchestrator: Orchestrator
     @Environment(\.dismiss) private var dismiss
-    @State private var versions: [LayoutSnapshot] = []
+    @State private var versions: [LayoutSnapshot]
+
+    init(orchestrator: Orchestrator) {
+        self.orchestrator = orchestrator
+        self._versions = State(
+            initialValue: orchestrator.snapshotStore.versions(for: orchestrator.screenDetector.profileKey)
+        )
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {

@@ -497,7 +497,7 @@ final class Orchestrator: ObservableObject {
         )
         switch restoreResult {
         case .restored:
-            if !needsStableRestore, let moveCount = ruleApplyService.applyRulesIfAvailable() {
+            if !needsStableRestore, let moveCount = ruleApplyService.applyRulesIfAvailable(useOtherProfiles: true) {
                 Log.rule.info("Applied \(moveCount) rule moves after snapshot restore")
             }
         case .missing:

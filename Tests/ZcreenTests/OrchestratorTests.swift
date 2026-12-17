@@ -3,6 +3,86 @@ import ApplicationServices
 @testable import Zcreen
 
 final class OrchestratorTests: XCTestCase {
+    func testFirstVisitBorrowsNewestConnectedDisplayGeometry() {
+        checkOtherProfile(primary: [], expected: [borrowedFrame])
+    }
+
+    func testCurrentProfileWinsAndOnlyMissingSiblingBorrowsGeometry() {
+        checkOtherProfile(primary: ["One"], titles: ["One", "Two"],
+                          expected: [primaryFrame, borrowedFrame])
+    }
+
+    func testCurrentProfileWinsEvenWithNewerOtherProfile() {
+        checkOtherProfile(primary: ["Two"], expected: [primaryFrame])
+    }
+
+    func testManualRestoreDoesNotBorrowOtherProfiles() {
+        checkOtherProfile(primary: ["One"], titles: ["One", "Two"], manual: true, expected: [primaryFrame])
+    }
+
+    func testRuleBorrowsGeometryOnlyFromItsOwnDestination() {
+        checkOtherProfile(primary: [], rule: "Portrait", expected: [borrowedFrame])
+        checkOtherProfile(primary: [], rule: "Built-in", expected: [])
+    }
+
+    func testAmbiguousSameTitleWindowsDoNotBorrowOneSlot() {
+        checkOtherProfile(primary: [], titles: ["Two", "Two"], expected: [])
+    }
+
+    func testUnrelatedWindowDoesNotInheritSiblingGeometry() {
+        checkOtherProfile(primary: ["One"], titles: ["One", "Other"], expected: [primaryFrame])
+    }
+
+    private var borrowedFrame: CGRect { CGRect(x: 1612, y: 200, width: 500, height: 1000) }
+    private var primaryFrame: CGRect { CGRect(x: 20, y: 30, width: 600, height: 400) }
+
+    private func checkOtherProfile(primary: [String], titles: [String] = ["Two"], rule: String? = nil,
+                                   manual: Bool = false, expected: [CGRect],
+                                   file: StaticString = #filePath, line: UInt = #line) {
+        let detector = ScreenDetector(shouldRegisterCallback: false)
+        let portrait = makeScreen(displayID: 2, name: "Portrait",
+                                  frame: CGRect(x: 1512, y: -1018, width: 1000, height: 2000))
+        detector.setStateForTesting(screens: [makeScreen(), portrait], profileKey: "two")
+        let id = "com.test.app"
+        let config = ConfigManager(loadFromDisk: false, configDirectory: tempDirectory())
+        if let rule {
+            config.setStateForTesting(configuration: Configuration(version: 1,
+                screens: [ScreenAlias(alias: "target", nameContains: rule)],
+                rules: [Rule(app: AppMatcher(bundleId: id, nameContains: nil),
+                             targetScreen: "target", profileOverrides: nil)], profiles: nil, windowFilter: nil))
+        }
+        let directory = tempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LayoutSnapshotStore(snapshotDirectory: directory, scheduleAfter: { _, _ in },
+                                        runningBundleIds: { [id] })
+        let manager = TestWindowManager()
+        manager.windowsByBundle[id] = titles.enumerated().map { index, title in
+            WindowManager.WindowInfo(pid: 1, bundleId: id, appName: "Test App", title: title,
+                role: "AXWindow", subrole: "AXStandardWindow", isMinimized: false,
+                frame: CGRect(x: 100, y: 100, width: 400, height: 300),
+                axWindow: AXUIElementCreateApplication(pid_t(500 + index)))
+        }
+        let orchestrator = makeOrchestrator(screenDetector: detector, configManager: config,
+                                            windowManager: manager, snapshotStore: store)
+        for (index, key) in [portrait.uniqueKey, portrait.uniqueKey, "removed"].enumerated() {
+            let window = WindowSnapshot(bundleId: id, appName: "Test App", windowTitle: "Two",
+                frame: .init(CGRect(x: 4100, y: 200, width: 500, height: 1000)),
+                screenName: "Portrait", screenKey: key,
+                relativeFrame: .init(x: index == 1 ? 0.1 : 0.3, y: 0.1, width: 0.5, height: 0.5))
+            XCTAssertTrue(store.save(snapshot: LayoutSnapshot(profileKey: "other-\(index)", profileLabel: "Other",
+                timestamp: Date(timeIntervalSince1970: Double(index + 100)), windows: [window])))
+        }
+        if !primary.isEmpty {
+            let current = makeLayoutSnapshot(profileKey: "two", profileLabel: "Two", titles: primary)
+            XCTAssertTrue(store.save(snapshot: LayoutSnapshot(profileKey: "two", profileLabel: "Two",
+                timestamp: Date(timeIntervalSince1970: 1), windows: current.windows)))
+        }
+        if manual { orchestrator.restoreCurrentLayout() }
+        else { orchestrator.handleScreenChange(newProfileKey: "two") }
+        XCTAssertEqual(manager.movedFrames, expected, file: file, line: line)
+        XCTAssertEqual(store.load(profileKey: "two")?.windows.count ?? 0, primary.count, file: file, line: line)
+    }
+
     func testWakeWithoutAutomaticRestoreReopensSaveGateAfterSettling() {
         let detector = makeScreenDetector(screen: makeScreen(), profileKey: "main", profileLabel: "Main")
         let store = TestSnapshotStore()
@@ -1163,6 +1243,7 @@ private final class TestSnapshotStore: LayoutSnapshotStore {
 
     override func restoreSnapshot(_ snapshot: LayoutSnapshot, windowManager: WindowManager,
                                   excludeAppMatchers: [AppMatcher], windowFilter: WindowFilter,
+                                  fallbackProfiles: [LayoutSnapshot],
                                   completion: ((RestoreOutcome) -> Void)?) {
         lastExcludeAppMatchers = excludeAppMatchers
         restoreCallCount += 1

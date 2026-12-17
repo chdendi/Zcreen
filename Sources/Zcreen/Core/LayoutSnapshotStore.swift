@@ -257,7 +257,7 @@ class LayoutSnapshotStore: ObservableObject {
             return saved
         }
         run.dropWindow(window)
-        if run.moved.isEmpty, run.pending.isEmpty {
+        if run.moved.isEmpty, run.pending.isEmpty, run.fallbacks.isEmpty {
             completeRestore(run, drifted: [], canceled: run.placed.isEmpty)
         }
     }
@@ -274,8 +274,60 @@ class LayoutSnapshotStore: ObservableObject {
         return true
     }
 
+    /// Only current versions from other display sets are candidates. Never use
+    /// absolute desktop coordinates from another arrangement.
+    func fallbackProfiles(excluding key: String, screens: [ScreenInfo],
+                          excludeAppMatchers: [AppMatcher], windowFilter: WindowFilter) -> [LayoutSnapshot] {
+        let connected = Set(screens.map(\.uniqueKey))
+        let active = runningBundleIds()
+        return cache.values.compactMap { profile -> LayoutSnapshot? in
+            guard profile.profileKey != key else { return nil }
+            let windows = profile.windows.filter { saved in
+                guard active.contains(saved.bundleId), let screen = saved.screenKey, connected.contains(screen),
+                      let rect = saved.relativeFrame, rect.width > 0, rect.height > 0 else { return false }
+                return windowFilter.allows(snapshot: saved) &&
+                    !isExcluded(bundleId: saved.bundleId, appName: saved.appName, excludeAppMatchers: excludeAppMatchers)
+            }
+            guard !windows.isEmpty else { return nil }
+            return LayoutSnapshot(profileKey: profile.profileKey, profileLabel: profile.profileLabel,
+                                  timestamp: profile.timestamp, windows: windows)
+        }.sorted { $0.timestamp == $1.timestamp ? $0.profileKey < $1.profileKey : $0.timestamp > $1.timestamp }
+    }
+
+    typealias FallbackSource = (key: String, windows: [WindowSnapshot])
+
+    /// Match against the full app group so a sibling cannot inherit a slot
+    /// already taken by a primary match. Only unclaimed live windows are moved.
+    func fallbackMatches(from sources: [FallbackSource], candidates: [WindowMatchCandidate],
+                         elements: [AXUIElement], claimed: Set<Int>,
+                         hasPrimary: Bool) -> [(WindowSnapshot, WindowMatchAssignment)] {
+        var used = claimed
+        var result: [(WindowSnapshot, WindowMatchAssignment)] = []
+        for source in sources {
+            if used.count == candidates.count { break }
+            let matches = WindowMatcher.match(
+                saved: source.windows, running: candidates,
+                savedElements: identityElements(for: source.windows, profileKey: source.key),
+                runningElements: elements
+            )
+            for match in matches where !used.contains(match.runningIndex) {
+                let other = source.windows[match.savedIndex]
+                let title = other.windowTitle
+                let uniqueTitle = title?.isEmpty == false && title == candidates[match.runningIndex].title
+                    && candidates.filter { $0.title == title }.count == 1
+                    && source.windows.filter { $0.windowTitle == title }.count == 1
+                guard match.isIdentity || uniqueTitle ||
+                    (!hasPrimary && candidates.count == 1 && source.windows.count == 1) else { continue }
+                used.insert(match.runningIndex)
+                result.append((other, match))
+            }
+        }
+        return result
+    }
+
     func restoreSnapshot(_ snapshot: LayoutSnapshot, windowManager: WindowManager,
                          excludeAppMatchers: [AppMatcher] = [], windowFilter: WindowFilter,
+                         fallbackProfiles: [LayoutSnapshot] = [],
                          completion: ((RestoreOutcome) -> Void)? = nil) {
         cancelRestore()
         let savedWindows = snapshot.windows.filter {
@@ -285,6 +337,11 @@ class LayoutSnapshotStore: ObservableObject {
         let run = RestoreRun(profileKey: snapshot.profileKey, profileLabel: snapshot.profileLabel,
                              windowManager: windowManager, excludeAppMatchers: excludeAppMatchers,
                              windowFilter: windowFilter, pending: savedWindows, completion: completion)
+        for profile in fallbackProfiles {
+            for (id, windows) in Dictionary(grouping: profile.windows, by: \.bundleId) {
+                run.fallbacks[id, default: []].append((profile.profileKey, windows))
+            }
+        }
         run.topology = screenDetector?.topologyFingerprint
         activeRestore = run
         restoreAttempt(run, attempt: 0)
@@ -305,7 +362,8 @@ class LayoutSnapshotStore: ObservableObject {
 
     private func restoreAttempt(_ run: RestoreRun, attempt: Int) {
         guard canContinue(run) else { return }
-        let available = run.windowManager.getWindows(bundleIds: Set(run.pending.map(\.bundleId))).filter { window in
+        let bundles = Set(run.pending.map(\.bundleId)).union(run.fallbacks.keys)
+        let available = run.windowManager.getWindows(bundleIds: bundles).filter { window in
             run.windowFilter.allows(window: window) && !run.isCompleted(window.axWindow) &&
                 !isExcluded(bundleId: window.bundleId, appName: window.appName,
                             excludeAppMatchers: run.excludeAppMatchers)
@@ -319,13 +377,15 @@ class LayoutSnapshotStore: ObservableObject {
         var requested = 0
         Log.snapshot.info("RESTORE: profile '\(run.profileLabel)', attempt \(attempt), \(run.pending.count) pending saved windows, \(available.count) available")
 
-        for (bundleId, saved) in savedByBundle {
+        for bundleId in bundles.sorted() {
+            let saved = savedByBundle[bundleId] ?? []
             let running = runningByBundle[bundleId] ?? []
             if saved.count > 1 || running.count > 1 { run.ambiguousBundles.insert(bundleId) }
             guard !running.isEmpty else {
                 if activeApps.contains(bundleId) {
                     stillPending.append(contentsOf: saved)
                 } else {
+                    run.fallbacks[bundleId] = nil
                     run.inactiveWindowCount += saved.count
                 }
                 continue
@@ -342,12 +402,22 @@ class LayoutSnapshotStore: ObservableObject {
                 previouslyAmbiguous: run.ambiguousBundles.contains(bundleId)
             )
             let matchedSaved = Set(assignments.map(\.savedIndex))
-            let matchedRunning = Set(assignments.map(\.runningIndex))
-            for assignment in assignments.sorted(by: { $0.savedIndex < $1.savedIndex }) {
-                let savedWindow = saved[assignment.savedIndex]
+            var matchedRunning = Set(assignments.map(\.runningIndex))
+            var placements = assignments.sorted { $0.savedIndex < $1.savedIndex }.map {
+                (saved[$0.savedIndex], $0, false)
+            }
+            let sources = run.fallbacks.removeValue(forKey: bundleId) ?? []
+            let additional = fallbackMatches(from: sources, candidates: candidates,
+                elements: running.map(\.axWindow), claimed: matchedRunning, hasPrimary: !saved.isEmpty)
+            for (other, match) in additional {
+                matchedRunning.insert(match.runningIndex)
+                placements.append((other, match, true))
+            }
+            for (savedWindow, assignment, fallback) in placements {
                 let window = running[assignment.runningIndex]
                 let target = savedWindow.resolvedFrame(using: currentScreens)
-                let label = assignment.isIdentity ? "identity" : (assignment.isLowConfidence ? "low-confidence" : "matched")
+                let confidence = assignment.isLowConfidence ? "low-confidence" : "matched"
+                let label = fallback ? "other profile" : (assignment.isIdentity ? "identity" : confidence)
                 let name = savedWindow.appName
                 run.markPlaced(window.axWindow, saved: savedWindow)
                 // Re-setting a frame the window already has still makes apps re-layout and flicker.
@@ -373,7 +443,7 @@ class LayoutSnapshotStore: ObservableObject {
         run.pending = stillPending
         Log.snapshot.info("RESTORE: requested \(requested) window moves; \(stillPending.count) windows pending")
 
-        guard !stillPending.isEmpty, attempt < Constants.Timing.snapshotMaxRetries else {
+        guard !stillPending.isEmpty || !run.fallbacks.isEmpty, attempt < Constants.Timing.snapshotMaxRetries else {
             if !stillPending.isEmpty {
                 Log.snapshot.warning("RESTORE: retry limit reached; \(stillPending.count) saved windows remain unmatched")
             }
@@ -646,6 +716,7 @@ private final class RestoreRun {
     let windowFilter: WindowFilter
     let completion: ((RestoreOutcome) -> Void)?
     var pending: [WindowSnapshot]
+    var fallbacks: [String: [LayoutSnapshotStore.FallbackSource]] = [:]
     var topology: String?
     var ambiguousBundles = Set<String>()
     var inactiveWindowCount = 0

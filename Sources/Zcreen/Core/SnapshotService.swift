@@ -482,6 +482,7 @@ final class SnapshotService {
         restoreLayout(
             profileKey: profileKey,
             profileLabel: profileLabel,
+            useOtherProfiles: true,
             successLogMessage: { snapshot in
                 "Requested layout restore for '\(snapshot.profileLabel)' (\(snapshot.windows.count) saved windows)"
             }
@@ -490,13 +491,9 @@ final class SnapshotService {
 
     private func restoreLayout(profileKey: String,
                                profileLabel: String,
+                               useOtherProfiles: Bool = false,
                                successLogMessage: (LayoutSnapshot) -> String) -> RestoreResult {
-        guard let snapshot = snapshotStore.load(profileKey: profileKey) else {
-            snapshotStore.cancelRestore()
-            return .missing(profileLabel: profileLabel)
-        }
-
-        snappedDuringRestore[profileKey] = nil
+        let stored = snapshotStore.load(profileKey: profileKey)
         let configuration = configManager.configuration
         let profileName = configuration.profileName(for: screenSession.screenCount)
         // Rules with a connected target restore their saved geometry through
@@ -507,11 +504,24 @@ final class SnapshotService {
                 configuration: configuration
             ) != nil
         }.map(\.app)
+        let filter = WindowFilter(configuration: configuration)
+        let fallbacks = useOtherProfiles ? snapshotStore.fallbackProfiles(
+            excluding: profileKey, screens: screenSession.currentScreens,
+            excludeAppMatchers: ruleApps, windowFilter: filter
+        ) : []
+        guard stored != nil || !fallbacks.isEmpty else {
+            snapshotStore.cancelRestore()
+            return .missing(profileLabel: profileLabel)
+        }
+        // A first visit can restore individual windows without creating a saved layout.
+        let snapshot = stored ?? LayoutSnapshot(profileKey: profileKey, profileLabel: profileLabel,
+                                                timestamp: now(), windows: [])
+        snappedDuringRestore[profileKey] = nil
         snapshotStore.restoreSnapshot(
             snapshot,
             windowManager: windowManager,
             excludeAppMatchers: ruleApps,
-            windowFilter: WindowFilter(configuration: configuration),
+            windowFilter: filter, fallbackProfiles: fallbacks,
             completion: { [weak self] outcome in
                 self?.recordRestoreOutcome(outcome)
                 if !outcome.canceled { self?.onRestoreFinished?(outcome) }

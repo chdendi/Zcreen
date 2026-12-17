@@ -477,6 +477,7 @@ private final class StubSnapshotStore: LayoutSnapshotStore {
 
     override func restoreSnapshot(_ snapshot: LayoutSnapshot, windowManager: WindowManager,
                                   excludeAppMatchers: [AppMatcher], windowFilter: WindowFilter,
+                                  fallbackProfiles: [LayoutSnapshot],
                                   completion: ((RestoreOutcome) -> Void)?) {
         if let restoreOutcome { completion?(restoreOutcome) }
     }

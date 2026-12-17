@@ -93,6 +93,7 @@ make install
 
 ### Save, restore and undo
 
+- On display changes, the current layout takes priority. For missing windows, including on a first visit, Zcreen checks other layouts newest first and reuses relative positions and sizes on the same connected display. App rules still choose the destination. Manual **Restore** and history restores stay within the selected layout.
 - **Save Layout** creates a checkpoint for the current displays. A successful save cancels earlier restore and rule retries. Wait for displays to settle after a change or wake.
 - **Restore** reports confirmed, unconfirmed and unmatched windows separately from windows of closed apps and requested rule moves. It leaves closed apps closed. **Retry Unconfirmed** rechecks the original windows and skips ones you have since moved.
 - **Undo** reverts the most recent snap, layout restore or rule placement, including automatic moves on app launch. It skips minimized windows and windows more than 2pt from their observed placement. Actions that move no windows preserve the previous undo record. Changing displays, sleeping or saving manually clears this in-memory action.

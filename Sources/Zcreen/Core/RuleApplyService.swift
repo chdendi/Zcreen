@@ -158,18 +158,18 @@ final class RuleApplyService {
     /// get the same retry treatment: a running app whose windows AX cannot see yet (common
     /// right after a display change or wake) is retried with backoff.
     @discardableResult
-    func applyRulesIfAvailable() -> Int? {
+    func applyRulesIfAvailable(useOtherProfiles: Bool = false) -> Int? {
         let config = configManager.configuration
         guard !config.effectiveRules.isEmpty else {
             return nil
         }
 
-        return applyResolvedRules(configuration: config, retryAttempt: 0)
+        return applyResolvedRules(configuration: config, retryAttempt: 0, useOtherProfiles: useOtherProfiles)
     }
 
     @discardableResult
     func applyFallbackRulesIfAvailable() -> Int? {
-        applyRulesIfAvailable()
+        applyRulesIfAvailable(useOtherProfiles: true)
     }
 
     func handleAppLaunch(bundleId: String?, appName: String?, keeping positioned: Set<AXUIElement> = [],
@@ -252,19 +252,24 @@ final class RuleApplyService {
 
     /// - Parameter retryAttempt: nil disables retries (manual "apply rules").
     private func applyResolvedRules(configuration: Configuration, retryAttempt: Int? = nil,
-                                    pending: Set<String>? = nil) -> Int {
+                                    pending: Set<String>? = nil, useOtherProfiles: Bool = false) -> Int {
         guard screenSession.screenDetector.liveGeometryMatchesScreens() else { return 0 }
         let targets = destinations(configuration)
         let filter = WindowFilter(configuration: configuration)
         let windows = pending.map { windowManager.getWindows(bundleIds: $0, filter: filter) }
             ?? windowManager.getAllWindows(filter: filter)
         let groups = Dictionary(grouping: windows, by: { $0.bundleId ?? "pid:\($0.pid)" })
+        let profiles = useOtherProfiles ? snapshotStore.fallbackProfiles(
+            excluding: screenSession.currentProfileKey, screens: screenSession.currentScreens,
+            excludeAppMatchers: [], windowFilter: filter
+        ) : []
         var applied = 0
         for appWindows in groups.values {
             guard let win = appWindows.first,
                   let index = targets.index(bundleId: win.bundleId, name: win.appName),
                   let screen = targets.rules[index].screen else { continue }
-            applied += applyWindows(appWindows, to: screen, configuration: configuration, recordMove: onMove)
+            applied += applyWindows(appWindows, to: screen, configuration: configuration,
+                                    fallbackProfiles: profiles, recordMove: onMove)
         }
 
         onRuleBatch?(applied)
@@ -289,13 +294,15 @@ final class RuleApplyService {
             guard topology == self.screenSession.screenDetector.topologyFingerprint else { return }
             let current = self.configManager.configuration
             guard !current.effectiveRules.isEmpty else { return }
-            _ = self.applyResolvedRules(configuration: current, retryAttempt: attempt + 1, pending: waiting)
+            _ = self.applyResolvedRules(configuration: current, retryAttempt: attempt + 1, pending: waiting,
+                                        useOtherProfiles: useOtherProfiles)
         }
         return applied
     }
 
     private func applyWindows(_ windows: [WindowManager.WindowInfo], to targetScreen: ScreenInfo,
                               configuration: Configuration, keeping positioned: Set<AXUIElement> = [],
+                              fallbackProfiles: [LayoutSnapshot] = [],
                               recordMove: ((Move) -> Void)?) -> Int {
         guard screenSession.screenDetector.liveGeometryMatchesScreens() else { return 0 }
         func record(_ win: WindowManager.WindowInfo, _ frame: CGRect?) {
@@ -322,9 +329,22 @@ final class RuleApplyService {
             savedElements: snapshotStore.identityElements(for: savedWindows, profileKey: profileKey),
             runningElements: windows.map(\.axWindow)
         )
-        let savedByRunningIndex = Dictionary(uniqueKeysWithValues: assignments.map {
+        var savedByRunningIndex = Dictionary(uniqueKeysWithValues: assignments.map {
             ($0.runningIndex, savedWindows[$0.savedIndex])
         })
+
+        if savedByRunningIndex.count < windows.count, !fallbackProfiles.isEmpty {
+            // A rule owns the destination. Only borrow geometry recorded on that display.
+            let sources = fallbackProfiles.map { profile in
+                (profile.profileKey, profile.windows.filter {
+                    $0.bundleId == windows.first?.bundleId && $0.screenKey == targetScreen.uniqueKey
+                })
+            }
+            let extra = snapshotStore.fallbackMatches(from: sources, candidates: candidates,
+                elements: windows.map(\.axWindow), claimed: Set(savedByRunningIndex.keys),
+                hasPrimary: !savedWindows.isEmpty)
+            for (saved, match) in extra { savedByRunningIndex[match.runningIndex] = saved }
+        }
 
         var applied = 0
         var verified: [RestoreOutcome.Placement] = []

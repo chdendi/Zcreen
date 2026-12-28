@@ -1,139 +1,107 @@
-<div align="right">
+[中文](./README.md) · **English**
 
-[中文](./README.md) | **English**
+# Zcreen
 
-</div>
+Zcreen is a macOS menu bar app that remembers window positions and sizes for each set of displays. Reconnect your displays to restore the layout, or drag a window to tile it.
 
-<h1 align="center">Zcreen</h1>
+**[Download the latest DMG](https://github.com/chdendi/Zcreen/releases/latest)** · macOS 13+ · Apple Silicon / Intel · Signed and notarized
 
-<p align="center">
-  <strong>Plug in your monitor, and your windows return to their last positions.</strong><br/>
-  Zero-dependency native Swift macOS menu bar app for multi-screen window management.
-</p>
+[![Dragging a terminal window onto the right half of the Snap Bar and releasing it to tile the window](./docs/img/snap-bar.gif)](./docs/img/snap-bar.mp4)
 
-<p align="center">
-  <a href="https://github.com/chdendi/Zcreen/actions/workflows/test.yml">
-    <img src="https://github.com/chdendi/Zcreen/actions/workflows/test.yml/badge.svg" alt="Tests">
-  </a>
-  <a href="https://github.com/chdendi/Zcreen/releases/latest">
-    <img src="https://img.shields.io/github/v/release/chdendi/Zcreen?style=flat&color=blue" alt="Latest Release">
-  </a>
-  <img src="https://img.shields.io/badge/platform-macOS%2013%2B%20(Universal)-lightgrey?style=flat" alt="Platform">
-  <img src="https://img.shields.io/badge/dependencies-0-2ea44f?style=flat" alt="Zero Dependencies">
-  <a href="./LICENSE">
-    <img src="https://img.shields.io/badge/license-MIT-green?style=flat" alt="License: MIT">
-  </a>
-</p>
+**Snap Bar** — Drag a window by its title bar. Hover over a zone at the top of the screen to preview the layout, then release to snap. Press Esc or release outside the zones to cancel.
 
-<p align="center">
-  <a href="https://github.com/chdendi/Zcreen/releases/latest"><strong>⬇️ Download Latest DMG (Signed & Notarized · Apple Silicon & Intel)</strong></a>
-</p>
+Fill the available space, center a window at 80% size, or split the screen into halves, thirds, or quarters. Portrait displays also support top and bottom halves.
 
-<!-- 📸 Add real product visuals under docs/img/ and uncomment:
-<p align="center">
-  <img src="docs/img/snap-bar-demo.gif" alt="Zcreen Snap Bar drag-to-snap demo" width="760" />
-</p>
-<p align="center">
-  <img src="docs/img/menu-bar-panel.png" alt="Zcreen menu bar panel" width="420" />
-</p>
--->
+## Quick start
 
----
+1. Open the DMG, drag Zcreen into Applications, and launch it.
+2. In System Settings → Privacy & Security → Accessibility, allow Zcreen to control windows.
+3. Arrange your windows and select **Save Layout** from the Zcreen menu. The panel shows the save time at the top.
+4. Move a window away and immediately click **Restore** to see it return.
 
-## Core Capabilities
+**Auto-restore on screen change** is on by default. Enable **Launch at Login** to start Zcreen when you sign in.
 
-| Feature | Details |
-|---------|---------|
-| **Auto Save & Restore Layouts** | Remembers exact window positions per physical screen combination using display UUIDs (with hardware fingerprint fallback); handles portrait screens, mixed resolutions, and arbitrary arrangements |
-| **History and undo** | Preview saved layouts in **History** or undo the last placement with **Undo** |
-| **App rules** | Open **Rules…** to see which running apps match each destination before applying rules |
-| **Snap Bar — Drag to Layout** | Floating layout bar pops up at the top of the screen while dragging a window: **Full / Padded (80%) / ½ / ⅓ / ¼**, auto-vertical splits on portrait displays, 6pt smart gaps |
-| **Caffeinate** | Keep the display awake for 1h / 2h / 4h, or choose **∞** to keep it awake until you click **Stop** or quit Zcreen |
-| **Low Disk Space Warning** | Displays remaining volume capacity when the Home volume drops strictly below **10%** free (metadata only — no scanning or cleanup) |
-| **One-Click Feedback** | Open `Feedback` from the menu (or click the top-left Zcreen icon 5 times) to compose a reviewable email draft. Attaching logs is optional |
+## Layouts
 
----
+| Action | What it does |
+| --- | --- |
+| **Save Layout** | Saves the layout for the connected displays. Autosave continues to update it. |
+| **Restore** | Restores the latest layout for these displays. Reopen closed apps first. |
+| **Undo** | Reverts the last snap, restore, or rule-based move. Skips windows you moved afterward. |
+| **Previous** | Restores the previous distinct layout. |
+| **History** | Browse previews, timestamps, and window counts. Click **Restore** on a version to use it. |
 
-## Engineering & Reliability Highlights
+**Auto-restore** starts with the current set of displays. For missing windows, Zcreen checks other layouts from newest to oldest. It reuses relative positions and sizes on the same display if it’s still connected. Manual restores use only the selected layout.
 
-- **Pure Swift, zero third-party dependencies**: Built with Swift Package Manager (SwiftUI + AppKit + Accessibility API), distributed as a signed & Apple-notarized Universal Binary (`arm64` + `x86_64`).
-- **Wake & display-reconfiguration guards**: Multi-pass restore retries and incomplete-inventory protection prevent transient wake states from overwriting saved layouts; unresponsive apps enter a timed `unresponsiveUntil` backoff so one hung process never stalls main-thread AX enumeration.
-- **Signature-verified atomic auto-updates**: `UpdateInstaller` validates Bundle ID and Developer ID Team Identifier against the running app using Apple `SecRequirement` + strict all-architecture `SecStaticCodeCheckValidity`, and waits for the replacement app to confirm that it started.
-- **Regression tests** cover the orchestrator, coordinate conversion, window matching, restore retry, disk/power monitors, and update staging on `macos-15` CI.
+**Undo** only moves windows. The undo record clears after a display change, sleep, or a successful manual save. Use **History** to switch saved versions.
 
-```mermaid
-flowchart LR
-    EVT["Display Change / Wake<br/>(ScreenDetector + PowerStateMonitor)"]
-    ORCH["Orchestrator<br/>Debounce · Reconfig Guard · Auto-Save"]
-    WM["WindowManager (AXUIElement)<br/>Unresponsive Backoff · Completeness Check"]
-    MATCH["WindowMatcher + CoordinateConverter<br/>Display UUID / Fingerprint + Coords"]
-    STORE["LayoutSnapshotStore<br/>Per-Profile Layout Snapshots"]
-    UPD["AutoUpdater + UpdateInstaller<br/>SecRequirement Verified Atomic Swap"]
+## App rules
 
-    EVT --> ORCH
-    ORCH --> WM --> MATCH --> STORE
-    ORCH -.-> UPD
-```
+Open **Config File** to assign apps to displays. Zcreen reloads the file when you save it. Once you have a valid rule, open **Rules…** to preview matches and click **Apply Rules**.
 
----
-
-## Install
-
-**Download (recommended)**: Grab the notarized DMG from [Releases](https://github.com/chdendi/Zcreen/releases/latest) → drag to `Applications` → launch → grant Accessibility permission.
-
-**Build from source**:
-
-```bash
-git clone https://github.com/chdendi/Zcreen.git && cd Zcreen
-make install
-```
-
-- **Requirements**: macOS 13+ (Ventura), Apple Silicon or Intel, Accessibility permission.
-- **Run tests** with `swift test`
-
-### Save, restore and undo
-
-- On display changes, the current layout takes priority. For missing windows, including on a first visit, Zcreen checks other layouts newest first and reuses relative positions and sizes on the same connected display. App rules still choose the destination. Manual **Restore** and history restores stay within the selected layout.
-- **Save Layout** creates a checkpoint for the current displays. A successful save cancels earlier restore and rule retries. Wait for displays to settle after a change or wake.
-- **Restore** reports confirmed, unconfirmed and unmatched windows separately from windows of closed apps and requested rule moves. It leaves closed apps closed. **Retry Unconfirmed** rechecks the original windows and skips ones you have since moved.
-- **Undo** reverts the most recent snap, layout restore or rule placement, including automatic moves on app launch. It skips minimized windows and windows more than 2pt from their observed placement. Actions that move no windows preserve the previous undo record. Changing displays, sleeping or saving manually clears this in-memory action.
-- **Previous** restores the last distinct layout. **History** shows previews, timestamps and window counts for the current displays. Choosing a version archives the current layout first. Undo moves windows. Use History to switch saved versions.
-- **Config File** initially creates an empty configuration. See the [example](./config-example.json) for optional rules. The first matching rule with a connected destination wins. Either bundle ID or name can match. Use one profile per display count. If there is no saved layout, **Restore** leaves windows alone. Open **Rules…** and select **Apply Rules** to use rules independently.
-
----
+Enable **Auto-apply on app launch** to run matching rules when an app starts.
 
 <details>
-<summary><strong>Snap Bar Zones, Auto-Update Details & Troubleshooting</strong></summary>
+<summary>Open Chrome on an external display</summary>
 
-### Snap Bar Zones
+Replace `U2723QE` with a unique part of the display name shown in the menu. If you already have a configuration, add the entries to the existing arrays.
 
-Drag a title bar and hover over a zone to preview the placement. Release over a zone to snap, or press Esc or release outside the zones to cancel.
+```json
+{
+  "version": 1,
+  "screens": [
+    { "alias": "desk", "nameContains": "U2723QE" }
+  ],
+  "rules": [
+    { "app": { "bundleId": "com.google.Chrome" }, "targetScreen": "desk" }
+  ]
+}
+```
 
-| Layout | Description |
-|--------|-------------|
-| **Full** | Entire screen |
-| **Padded** | 80% centered with margins |
-| **1/2** | Left / Right split |
-| **1/3** | Left / Center / Right |
-| **1/4** | Top-left / Top-right / Bottom-left / Bottom-right |
+A rule can match by bundle ID or app name. The first matching rule with a connected destination determines the display.
 
-### Auto-Updates, Logs & Feedback
-
-- **Update checks** run 24 hours after a successful check. Failures retry at increasing intervals from one minute to one hour. Use **Check for Updates** to check manually. Installation verifies the version, bundle ID and signing team again. Ad-hoc builds require a manual download.
-- **Recovery** uses a same-volume swap. After the new app confirms startup, the previous app is kept in the adjacent `.ZcreenUpdate-*/Previous.app`. A failed launch triggers a verified rollback once the new process stops. If the installer cannot verify the original app or confirm process exit, it preserves both copies. Keep the recovery directory and consult **Logs**. Upgrades from older clients still use their original installer.
-- **Feedback** opens from the menu or five clicks on the Zcreen icon within two seconds of each other. Logs are opt-in and limited to 4 MiB from the past two days. They may include app names, display details and window titles from older builds. Review the draft before sending. Use **Open Package** to retrieve the ZIP without a mail client. Creating a feedback package removes packages older than seven days.
-- **Local files** live in `~/Library/Logs/Zcreen/` for logs and `~/.config/zcreen/` for settings and snapshots. Snapshots include window titles. Review before sharing.
-
-### Troubleshooting
-
-| Problem | Solution |
-|---------|----------|
-| Accessibility permission required | System Settings → Privacy & Security → Accessibility → add Zcreen |
-| Permission lost after rebuild | Rebuilding produces a new code signature; re-enable Zcreen in Accessibility |
-| Snap Bar not showing | Confirm Accessibility permission is granted and restart Zcreen |
+To use different destinations with two or three displays, see `profileOverrides` in the [full example](./config-example.json). Define only one profile per display count.
 
 </details>
 
-## License
+## Other features
 
-[MIT](./LICENSE)
+- **Caffeinate** keeps the display awake for 1, 2, or 4 hours. Choose **∞** to keep it awake until you click **Stop** or quit Zcreen.
+- **Low disk space warning** appears only when the local volume containing your home folder has less than 10% free space. Zcreen never scans or deletes files for this check.
+- **Check for Updates** runs a manual update check. Zcreen verifies the version, bundle ID, and signing team before installation.
+
+<details>
+<summary>Troubleshooting</summary>
+
+- **Snap Bar missing?** Check the **Snap Bar** toggle and Accessibility permission. You may need to grant access again after a local rebuild.
+- **Can’t save after waking or changing displays?** Wait for the display list to settle, then click **Save Layout**.
+- **Window missing after a restore?** Check the panel. `unmatched` means no matching window was found. `in closed apps` means the app isn’t running. Open or unminimize the window and try again.
+- **Seeing `unconfirmed`?** Click **Retry Unconfirmed** to recheck window positions. Zcreen skips windows you’ve moved since the restore.
+- **Update failed?** Check **Logs**. Keep the recovery copy at `.ZcreenUpdate-*/Previous.app` next to Zcreen if present. Ad hoc builds require a manual download.
+
+</details>
+
+<details>
+<summary>Local data and feedback</summary>
+
+Configuration and snapshots live in `~/.config/zcreen/`. Click **Snapshots** to open the folder. Snapshots include window titles. Review them before sharing.
+
+Click **Logs** to open `~/Library/Logs/Zcreen/`. **Feedback** creates an email draft for you to review and send. Logs are optional and limited to 4 MiB from the past two days. They may include app names, display details, and window titles from older builds. Use **Open Package** to retrieve the ZIP without a mail client.
+
+</details>
+
+## Build from source
+
+Requires Swift 5.9 or later. Built with SwiftUI and AppKit, with no third-party dependencies.
+
+```bash
+git clone https://github.com/chdendi/Zcreen.git
+cd Zcreen
+swift test
+make install
+open ~/Applications/Zcreen.app
+```
+
+`make install` replaces any existing copy of Zcreen in `~/Applications`. After changing the UI or app entry point, run `make smoke-ui` in a macOS desktop session.
+
+[Layout restoration (Chinese)](./docs/architecture/layout-restoration-reference.md) · [CI](https://github.com/chdendi/Zcreen/actions/workflows/test.yml) · [MIT license](./LICENSE)
